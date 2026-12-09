@@ -1,0 +1,1562 @@
+---
+title: "The Stratified Costs of Environmental Heat"
+author: "Christian Chung"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+---
+
+<!--
+This file runs the full econometric analysis behind "The Stratified Costs of
+Environmental Heat" (MP_ChristianChung_2026.docx). It estimates every model and
+prints every table and figure of the paper, with the same table and figure
+numbers.
+
+1. Set base_dir in the settings chunk (or the THESIS_DATA environment variable)
+   to the thesis data folder.
+2. Knit to HTML. Every input is a local file; the two ACS microdata files take a
+   minute to read. Figures are also saved to outputs/heat_model/figures/ and the
+   main results as CSVs to outputs/heat_model/.
+3. Packages: tidyverse, readxl, lubridate, sandwich, lmtest, knitr, flextable,
+   officer, data.table, scales; ragg is optional.
+-->
+
+```{r setup}
+fig_dev <- if (requireNamespace("ragg", quietly = TRUE)) "ragg_png" else "png"
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 6.5, fig.height = 4, dpi = 300, dev = fig_dev)
+options(scipen = 999)
+```
+
+# Setup
+
+## Settings: data paths and study design
+
+Every assumption the analysis makes is set here: the summer months, the workday and early-shift hours, the minimum sensor coverage, Durham's PUMAs, the thresholds that classify occupations as outdoor or semi-outdoor, the mapping from O\*NET frequency categories to shares of workdays, and the OSHA cost benchmark.
+
+```{r settings, results = "hide"}
+# ---- where the data live -----------------------------------------------------
+base_dir <- Sys.getenv("THESIS_DATA",
+                       "/Users/cakchung/Downloads/Duke University/Master's Thesis/Thesis Data")
+
+sensor_file    <- file.path(base_dir, "Sensor_Data_Thesis.xlsx")
+onet_dir       <- file.path(base_dir, "db_30_2_excel")
+oews_file      <- file.path(base_dir, "Workforce", "OEWS_NC_Wages_2024.xlsx")
+# ACS 5-year PUMS person files for North Carolina (csv_pnc.zip from
+# https://www2.census.gov/programs-surveys/acs/data/pums/<year>/5-Year/), renamed
+pums_now_file  <- file.path(base_dir, "Workforce", "psam_p37_2024.csv")   # 2020-2024
+pums_base_file <- file.path(base_dir, "Workforce", "psam_p37_2019.csv")   # 2015-2019
+lodes_file     <- file.path(base_dir, "od_6f27ef9ef754a961da712a4cbf800871",
+                            "od_6f27ef9ef754a961da712a4cbf800871.csv")   # Durham OD, 2002-2023
+hri_file       <- file.path(base_dir, "Historic Redlining Indicator 2020.xlsx")
+out_dir        <- file.path(base_dir, "outputs", "heat_model")
+fig_dir        <- file.path(out_dir, "figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- study design ------------------------------------------------------------
+summer_months   <- 6:9          # June-September
+workday_hours   <- 9:16         # 9:00-17:00 local time (hours starting 9 ... 16)
+early_shift     <- 6:13         # 6:00-14:00, the precaution scenario
+summer_workdays <- 85           # weekdays June-September less July 4 and Labor Day
+hours_per_day   <- 8
+reference_watts <- 300          # moderate work, used for the sensor-level metric
+min_sensor_hours <- 200         # sensors with fewer summer workday hours are dropped
+
+# Durham County PUMAs (2010 and 2020 codes are the same)
+durham_pumas <- c("01301", "01302")
+
+# Outdoor: direct sun on at least this share of workdays. Semi-outdoor: a hot
+# setting of any kind on at least semi_outdoor_threshold of workdays.
+outdoor_threshold      <- 0.5
+semi_outdoor_threshold <- 0.6
+
+# Share of workdays spent in a work setting, by O*NET frequency category:
+# 1 never, 2 once a year or more but not monthly, 3 monthly but not weekly,
+# 4 weekly but not daily, 5 every day.
+setting_day_share <- c(`1` = 0, `2` = 0.02, `3` = 0.10, `4` = 0.50, `5` = 1.00)
+
+# ACS time of arrival at work (JWAP): codes 1-81 are arrivals before 7:00 a.m.
+early_arrival_max_code <- 81
+
+# Precaution cost benchmark: OSHA's proposed heat standard, $7.8 billion a year
+# across about 36 million covered workers (2023 dollars).
+precaution_cost_per_worker <- 7.8e9 / 36e6
+precaution_cost_scenarios <- c(`Half the OSHA cost` = 0.5, `OSHA benchmark` = 1, `Twice the OSHA cost` = 2)
+shift_starts <- 5:9             # 8-hour shift start times compared on the intensity margin
+
+set.seed(20261130)
+```
+
+## Packages
+
+```{r packages, results = "hide"}
+library(flextable)
+library(officer)     # loaded before readxl: officer also has a read_xlsx()
+library(tidyverse)
+library(readxl)
+library(lubridate)
+library(sandwich)
+library(lmtest)
+library(knitr)
+
+# Other packages in your R session (terra, raster, renv, data.table, MASS, ...) share
+# function names with these. If the conflicted package is active, name the versions
+# this file means so it runs the same in any session.
+if ("conflicted" %in% loadedNamespaces()) {
+  for (pkg in c("dplyr", "tidyr", "purrr", "ggplot2")) {
+    conflicted::conflict_prefer_all(pkg, quiet = TRUE)
+  }
+  conflicted::conflicts_prefer(
+    dplyr::filter, dplyr::select, dplyr::lag, dplyr::first, dplyr::last,
+    dplyr::between, dplyr::union, dplyr::setdiff, dplyr::src, dplyr::near,
+    base::intersect,
+    tidyr::extract, purrr::transpose, readr::col_factor,
+    lubridate::hour, lubridate::month, lubridate::year, lubridate::wday,
+    stats::update, stats::median, stats::quantile, stats::weighted.mean,
+    base::scale, base::mean, base::rev, base::sort,
+    flextable::font, flextable::align, flextable::compose, flextable::border, readxl::read_xlsx,
+    .quiet = TRUE)
+}
+```
+
+## Helper functions
+
+Heat stress (Stull wet bulb, WBGT, the Kjellstrom work-capacity function), estimation (exact two-way fixed effects by alternating projections, linear models with occupation-clustered or HC3 standard errors, linear combinations, the Oster bound), equity measures (the concentration index, the Kakwani index, weighted quantiles), and formatting for the numbers quoted in the paper.
+
+```{r helpers, results = "hide"}
+# ---- heat stress -------------------------------------------------------------
+# Psychrometric wet-bulb temperature (Stull 2011), T in deg C, RH in percent.
+wetbulb_stull <- function(T, RH) {
+  T * atan(0.151977 * sqrt(RH + 8.313659)) + atan(T + RH) - atan(RH - 1.676331) +
+    0.00391838 * RH^1.5 * atan(0.023101 * RH) - 4.686035
+}
+# WBGT in the shade (ISO 7243 form with globe temperature taken as air temperature)
+wbgt_shade <- function(T, RH) 0.7 * wetbulb_stull(T, RH) + 0.3 * T
+# Simplified WBGT of the Australian Bureau of Meteorology, used as a check
+wbgt_simple <- function(T, RH) {
+  e <- RH / 100 * 6.105 * exp(17.27 * T / (237.7 + T))
+  0.567 * T + 0.393 * e + 3.94
+}
+
+# Work capacity in the heat (Kjellstrom et al. 2018):
+# capacity = 0.1 + 0.9 / (1 + (WBGT / a)^b), defined at 200, 300 and 400 W.
+hothaps <- tibble(watts = c(200, 300, 400),
+                  a = c(34.64, 32.93, 30.94),
+                  b = c(22.72, 17.81, 16.64))
+work_loss <- function(wbgt, watts) {
+  w <- pmin(pmax(watts, 200), 400)
+  a <- approx(hothaps$watts, hothaps$a, xout = w)$y
+  b <- approx(hothaps$watts, hothaps$b, xout = w)$y
+  1 - (0.1 + 0.9 / (1 + (pmax(wbgt, 0) / a)^b))
+}
+
+# ---- estimation --------------------------------------------------------------
+# Exact two-way fixed effects by alternating projections (unbalanced panels)
+twoway_fe <- function(y, a, b, tol = 1e-10, max_iter = 1000) {
+  a <- factor(a); b <- factor(b); mu <- mean(y)
+  fa <- setNames(rep(0, nlevels(a)), levels(a)); fb <- setNames(rep(0, nlevels(b)), levels(b))
+  for (i in seq_len(max_iter)) {
+    fa_new <- tapply(y - mu - fb[b], a, mean)
+    fb_new <- tapply(y - mu - fa_new[a], b, mean)
+    done <- max(abs(fa_new - fa)) < tol
+    fa <- fa_new; fb <- fb_new
+    if (done) break
+  }
+  list(place = fa, weather = fb, mu = mu, resid = y - mu - fa[a] - fb[b])
+}
+
+# Fit a linear model and remember the cluster variable
+lm_cl <- function(formula, data, cluster = NULL, weights = NULL) {
+  data <- data[complete.cases(data[, all.vars(formula)]), ]
+  if (is.null(weights)) {
+    fit <- lm(formula, data = data)
+  } else {
+    data$.w <- data[[weights]]
+    fit <- lm(formula, data = data, weights = .w)
+  }
+  if (!is.null(cluster)) attr(fit, "cluster") <- data[[cluster]]
+  fit
+}
+vcov_robust <- function(fit) {
+  cl <- attr(fit, "cluster")
+  if (!is.null(cl)) return(sandwich::vcovCL(fit, cluster = cl, type = "HC1"))
+  V <- sandwich::vcovHC(fit, type = "HC3")
+  if (any(!is.finite(diag(V)))) V <- sandwich::vcovHC(fit, type = "HC1")
+  V
+}
+robust_coefs <- function(fit) {
+  ct <- lmtest::coeftest(fit, vcov. = vcov_robust(fit))
+  tibble(term = rownames(ct), estimate = ct[, 1], std.error = ct[, 2], p.value = ct[, 4])
+}
+lincom <- function(fit, terms) {
+  b <- coef(fit); V <- vcov_robust(fit)
+  g <- setNames(rep(0, length(b)), names(b)); g[terms] <- 1
+  est <- sum(g * b); se <- sqrt(drop(t(g) %*% V %*% g))
+  tibble(estimate = est, std.error = se, p.value = 2 * pnorm(-abs(est / se)))
+}
+stars <- function(p) case_when(p < 0.01 ~ "***", p < 0.05 ~ "**", p < 0.10 ~ "*", TRUE ~ "")
+
+# Oster (2019) coefficient-stability bound
+oster_bound <- function(short, long, var, r_max_mult = 1.3) {
+  b_dot <- unname(coef(short)[var]); r_dot <- summary(short)$r.squared
+  b_til <- unname(coef(long)[var]);  r_til <- summary(long)$r.squared
+  r_max <- min(r_max_mult * r_til, 1)
+  denom <- (b_dot - b_til) * (r_max - r_til)
+  tibble(beta_uncontrolled = b_dot, beta_controlled = b_til,
+         R2_uncontrolled = r_dot, R2_controlled = r_til, R_max = r_max,
+         beta_star_delta1 = b_til - (b_dot - b_til) * (r_max - r_til) / (r_til - r_dot),
+         delta_for_zero = if (abs(denom) < 1e-12) Inf else b_til * (r_til - r_dot) / denom)
+}
+
+# ---- equity ------------------------------------------------------------------
+concentration_index <- function(h, income, w = rep(1, length(h))) {
+  ok <- !is.na(h) & !is.na(income) & !is.na(w) & w > 0
+  h <- h[ok]; income <- income[ok]; w <- w[ok]
+  o <- order(income); h <- h[o]; income <- income[o]; w <- w[o]
+  W <- sum(w); cum <- cumsum(w)
+  lev <- match(income, unique(income))
+  block_end <- tapply(cum, lev, max); block_start <- c(0, head(block_end, -1))
+  R <- ((block_start + block_end) / 2 / W)[lev]
+  mu <- sum(w * h) / W
+  2 * sum(w * (h - mu) * (R - sum(w * R) / W)) / W / mu
+}
+kakwani <- function(nb, income, w) {
+  k <- concentration_index(nb, income, w) - concentration_index(income, income, w)
+  tibble(K = k, reading = case_when(abs(k) < 0.005 ~ "Proportional",
+                                    k < 0 ~ "Progressive", TRUE ~ "Regressive"))
+}
+wtd_median <- function(x, w) { o <- order(x); x[o][which(cumsum(w[o]) >= sum(w) / 2)[1]] }
+wtd_ntile <- function(x, w, n = 5) {
+  o <- order(x); cw <- cumsum(w[o]) / sum(w)
+  g <- integer(length(x)); g[o] <- pmin(ceiling(cw * n), n); g
+}
+conc_curve <- function(h, income, w, grid = seq(0, 1, by = 0.005)) {
+  ok <- !is.na(h) & !is.na(income) & !is.na(w) & w > 0
+  o <- order(income[ok]); h <- h[ok][o]; w <- w[ok][o]
+  x <- c(0, cumsum(w) / sum(w)); y <- c(0, cumsum(w * h) / sum(w * h))
+  tibble(people = grid, heat = approx(x, y, xout = grid, ties = "ordered")$y)
+}
+step_path <- function(width, height) {
+  x_end <- cumsum(width); x_start <- c(0, head(x_end, -1))
+  tibble(x = c(rbind(x_start, x_end)), y = rep(height, each = 2))
+}
+
+# ---- numbers in the text -------------------------------------------------------
+num <- function(x, d = 2) sub("^-", "\u2212", formatC(x, format = "f", digits = d, big.mark = ","))   # true minus sign
+cnt <- function(x) formatC(round(x), format = "d", big.mark = ",")
+usd0 <- function(x) scales::dollar(x, accuracy = 1)
+pct <- function(x, d = 1) paste0(num(100 * x, d), "%")
+pctw <- function(x, d = 1) paste(num(100 * x, d), "percent")   # running text (Chicago style)
+pval <- function(p) if (is.na(p)) "n/a" else if (p < 0.001) "*p* < .001" else paste0("*p* = ", sub("^0", "", num(p, 3)))
+either <- function(x, pos, neg) if (is.na(x)) "" else if (x >= 0) pos else neg
+sig_phrase <- function(p) {
+  if (is.na(p)) return("could not be estimated")
+  if (p < 0.01) "statistically significant at the 1% level" else
+    if (p < 0.05) "statistically significant at the 5% level" else
+      if (p < 0.10) "statistically significant at the 10% level" else "not statistically significant at conventional levels"
+}
+coef_of <- function(fit, term) robust_coefs(fit) %>% filter(.data$term == !!term)
+```
+
+## Table and figure numbering, and table and figure style
+
+```{r numbering, results = "hide"}
+# Table and figure numbers follow these lists. Ids in the *_app lists are
+# numbered A1, A2, ... and print in the appendices.
+tab_ids_main <- c("predictions", "data", "hyp", "variance", "settings", "durham_occ", "race_exposure",
+                  "sorting", "vertical", "wage", "premium_race", "growth", "tipping", "redlining",
+                  "cba_race", "coverage", "summary", "alternatives")
+tab_ids_app  <- c("data_avail", "sensor_clean", "acs_clean", "site_model", "hourly", "marginal_damage",
+                  "horizontal", "early_desc", "early_model", "oster", "oews", "tip_heat",
+                  "redlining_desc", "cba_quintile", "kakwani", "clears", "marginal_heat")
+fig_ids_main <- c("holc_zoning", "lst_mean_holc", "lst_max_holc", "hourly", "damage", "occupations",
+                  "horizontal", "sorting_coef", "concentration", "hedonic", "added_variable", "tipping",
+                  "redlining", "quintile", "mbmc", "total_cost", "mb_race", "shift_start", "marginal_heat")
+fig_ids_app  <- c("place", "workload", "oews", "splits", "lst_mean_county", "lst_max_county", "holc_1937",
+                  "nws_chart", "heat_impacts", "frontier_single", "frontier_multi")
+
+num_of <- function(id, main, app) {
+  i <- match(id, main); if (!is.na(i)) return(as.character(i))
+  j <- match(id, app);  if (!is.na(j)) return(paste0("A", j))
+  stop("No table or figure with id '", id, "'", call. = FALSE)
+}
+tn <- function(id) paste("Table", num_of(id, tab_ids_main, tab_ids_app))
+fn <- function(id) paste("Figure", num_of(id, fig_ids_main, fig_ids_app))
+```
+```{r style, results = "hide"}
+# ---- one style for every figure and table --------------------------------------
+font_family <- "Times New Roman"
+ink <- "#191919"; ink_2 <- "#4d4d4d"; rule <- "#e6e6e6"; neutral <- "#9c9c9c"
+pal_race    <- c(White = "#257de0", Black = "#f47230", Hispanic = "#00b894")
+pal_site    <- c(Sun = "#f47230", Shade = "#257de0")
+pal_setting <- c(Outdoor = "#f47230", `Semi-outdoor` = "#257de0", Indoor = neutral)
+pal_area    <- c(`North Carolina` = "#257de0", `Durham County` = "#f47230")
+pal_grade   <- c(`Mostly C–D (HRI of 3 or more)` = "#f47230", `Mostly A–B (HRI under 3)` = "#257de0",
+                 `Not graded by HOLC` = neutral)
+pal_watts   <- c(`200 W (light work)` = "#9cc3f2", `300 W (moderate work)` = "#257de0",
+                 `400 W (heavy work)` = "#0f4c97")
+
+theme_heat <- function(base_size = 11) {
+  theme_minimal(base_size = base_size, base_family = font_family) +
+    theme(text = element_text(colour = ink, family = font_family),
+          axis.text = element_text(colour = ink_2),
+          axis.title = element_text(colour = ink, size = rel(0.95)),
+          axis.title.x = element_text(margin = margin(t = 6)),
+          axis.title.y = element_text(margin = margin(r = 6)),
+          plot.title = element_text(face = "bold", size = rel(1.05)),
+          plot.title.position = "plot",
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = rule, linewidth = 0.3),
+          legend.position = "top", legend.justification = "left", legend.title = element_blank(),
+          legend.text = element_text(size = rel(0.9)),
+          strip.text = element_text(face = "bold", hjust = 0, colour = ink, size = rel(0.95)),
+          strip.placement = "outside")
+}
+theme_set(theme_heat())
+update_geom_defaults("text", list(family = font_family, colour = ink, size = 3.3))
+update_geom_defaults("label", list(family = font_family, colour = ink, size = 3.3))
+usd <- scales::label_dollar(accuracy = 1)
+# Panel labels that act as y-axis titles (left) or x-axis titles (bottom)
+strip_as_y <- theme(strip.text.y.left = element_text(angle = 90, face = "plain", hjust = 0.5, size = rel(0.95)))
+strip_as_x <- theme(strip.text.x.bottom = element_text(face = "plain", hjust = 0.5, size = rel(0.95)))
+
+save_device <- if (requireNamespace("ragg", quietly = TRUE)) ragg::agg_png else "png"
+
+# A paragraph in one of the reference document's custom styles
+styled_par <- function(style, text) cat("\n\n::: {custom-style=\"", style, "\"}\n", text, "\n:::\n\n", sep = "")
+
+# A figure from an image file (maps and diagrams carried over from the draft)
+apa_static_figure <- function(path, id, title, note = NULL, width = "6.5in") {
+  if (file.exists(path)) {
+    cat("\n\n::: {custom-style=\"Figure Image\"}\n![](", path, "){width=", width, "}\n:::\n\n", sep = "")
+  } else {
+    styled_par("Figure Caption", paste0("[Image file not found: ", path, "]"))
+  }
+  figure_caption(id, title, note)
+}
+
+# Boxed caption below a figure: bold "Figure 1. Title." followed by the note
+figure_caption <- function(id, title, note = NULL) {
+  title <- sub("[.]?$", ".", title)
+  styled_par("Figure Caption", paste0("**", fn(id), ". ", title, "**", if (!is.null(note)) paste0(" ", note) else ""))
+}
+
+# Figure: bold number, italic title, the plot, then an italic "Note."
+# The PNG copy in outputs/heat_model/figures carries the number and title.
+apa_figure <- function(p, id, title, note = NULL, file, width = 6.5, height = 4) {
+  ggsave(file.path(fig_dir, paste0(file, ".png")), p + labs(title = str_wrap(paste0(fn(id), ". ", title), 80)),
+         width = width, height = height + 0.6, dpi = 300, bg = "white", device = save_device)
+  cat("\n\n::: {custom-style=\"Figure Image\"}\n")
+  print(p)
+  cat("\n:::\n\n")
+  figure_caption(id, title, note)
+  invisible(p)
+}
+
+# APA table: bold number, italic title, rules above and below the column heads
+# and at the bottom, an italic "Note." below. digits works like knitr::kable:
+# one value for every numeric column, or one value per column.
+note_par <- function(note, star_note = FALSE) {
+  parts <- list(as_i("Note."), as_chunk(paste0(" ", note)))
+  if (star_note) parts <- c(parts, list(as_chunk(" *"), as_i("p"), as_chunk(" < .10. **"), as_i("p"),
+                                        as_chunk(" < .05. ***"), as_i("p"), as_chunk(" < .01.")))
+  do.call(as_paragraph, parts)
+}
+apa_flextable <- function(ft, id, title, note = NULL, star_note = FALSE, body_rules = NULL) {
+  n_head <- nrow_part(ft, "header")
+  ft <- ft %>%
+    add_header_lines(values = "") %>%
+    flextable::compose(i = 1, j = 1, part = "header",
+                       value = as_paragraph(as_b(paste0(tn(id), ".")), " ", title)) %>%
+    border_remove() %>%
+    hline(i = 1, part = "header", border = fp_border(width = 1)) %>%
+    hline_bottom(part = "header", border = fp_border(width = 1)) %>%
+    hline_bottom(part = "body", border = fp_border(width = 1)) %>%
+    font(fontname = font_family, part = "all") %>%
+    fontsize(size = 10, part = "all") %>%
+    fontsize(i = 1, size = 12, part = "header") %>%
+    bold(i = seq(2, 1 + n_head), part = "header") %>%
+    align(i = 1, align = "left", part = "header") %>%
+    align(i = seq(2, 1 + n_head), align = "center", part = "header") %>%
+    align(j = 1, align = "left", part = "all") %>%
+    padding(padding.top = 2, padding.bottom = 2, part = "all") %>%
+    padding(i = 1, padding.left = 0, padding.bottom = 6, part = "header") %>%
+    valign(valign = "bottom", part = "header")
+  if (!is.null(body_rules)) ft <- hline(ft, i = body_rules, part = "body", border = fp_border(width = 0.5))
+  if (!is.null(note) || star_note) {
+    ft <- add_footer_lines(ft, values = "") %>%
+      flextable::compose(i = 1, j = 1, part = "footer", value = note_par(if (is.null(note)) "" else note, star_note)) %>%
+      font(fontname = font_family, part = "footer") %>% fontsize(size = 10, part = "footer") %>%
+      padding(padding.left = 0, part = "footer")
+  }
+  # Word options: no row splitting, no repeated title rows (option names differ by flextable version)
+  word_opts <- list(split = FALSE, keep_with_next = TRUE, repeat_headers = FALSE)
+  word_opts <- word_opts[names(word_opts) %in% names(formals(getFromNamespace("opts_ft_word", "flextable")))]
+  ft <- set_table_properties(ft, layout = "autofit", width = 1, opts_word = word_opts)
+  # Keep each table on one page so its number, title, and column heads stay together
+  if (exists("paginate", envir = asNamespace("flextable"))) ft <- flextable::paginate(ft, init = TRUE, hdr_ftr = TRUE)
+  ft
+}
+apa_table <- function(df, id, title, note = NULL, digits = 2) {
+  df <- as.data.frame(df, check.names = FALSE)
+  d <- rep_len(digits, ncol(df))
+  for (j in seq_along(df)) {
+    x <- df[[j]]
+    df[[j]] <- if (is.numeric(x)) ifelse(is.na(x), "", num(x, d[j])) else
+      if (inherits(x, "Date")) paste(month.name[month(x)], paste0(day(x), ","), year(x)) else replace_na(as.character(x), "")
+  }
+  ft <- flextable(df) %>% align(j = seq_len(ncol(df))[-1], align = "center", part = "body")
+  apa_flextable(ft, id, title, note)
+}
+# Regression table: coefficient with stars, robust standard error beneath it.
+apa_reg_table <- function(models, labels, id, title, note = NULL, add_rows = NULL, digits = 3) {
+  coefs <- imap_dfr(models, ~ robust_coefs(.x) %>% mutate(model = .y)) %>%
+    filter(term %in% names(labels))
+  rows <- list()
+  for (t in names(labels)) {
+    ct <- coefs %>% filter(term == t)
+    if (!nrow(ct)) next
+    est <- map_chr(names(models), function(m) { r <- ct %>% filter(model == m)
+      if (!nrow(r)) "" else paste0(num(r$estimate, digits), stars(r$p.value)) })
+    se <- map_chr(names(models), function(m) { r <- ct %>% filter(model == m)
+      if (!nrow(r)) "" else paste0("(", num(r$std.error, digits), ")") })
+    rows[[length(rows) + 1]] <- c(labels[[t]], est)
+    rows[[length(rows) + 1]] <- c("", se)
+  }
+  body <- do.call(rbind, rows)
+  n_coef_rows <- nrow(body)
+  if (!is.null(add_rows)) body <- rbind(body, do.call(rbind, imap(add_rows, ~ c(.y, .x))))
+  body <- rbind(body,
+                c("Observations", map_chr(models, ~ cnt(nobs(.x)))),
+                c("R²", map_chr(models, ~ num(summary(.x)$r.squared, 3))))
+  df <- as.data.frame(body, stringsAsFactors = FALSE)
+  names(df) <- c("Variable", names(models))
+  ft <- flextable(df) %>% align(j = seq_len(ncol(df))[-1], align = "center", part = "body")
+  apa_flextable(ft, id, title, note = note, star_note = TRUE, body_rules = n_coef_rows)
+}
+```
+
+# Data
+
+
+## Sensor network
+
+Ten-minute readings averaged to sensor-hours (at least three readings), screened for implausible values, and limited to summer workday hours at sensors with at least 200 such hours.
+
+```{r data-sensors, results = "hide"}
+sensor_raw <- read_xlsx(sensor_file)
+
+sensor_sites <- sensor_raw %>%
+  transmute(sensor = as.character(Sensor_ID), shade = Shade_Type,
+            vegetation = as.numeric(Percent_Vegetation), svf = as.numeric(SVF)) %>%
+  distinct(sensor, .keep_all = TRUE)
+
+sensor_hourly <- sensor_raw %>%
+  transmute(sensor = as.character(Sensor_ID),
+            time = as.POSIXct(Date_Time_Format, tz = "UTC"),   # clock is local time
+            temp_c = (as.numeric(Temperature) - 32) * 5 / 9,
+            rh = as.numeric(Relative_Humidity)) %>%
+  filter(!is.na(time), between(temp_c, -10, 50), between(rh, 1, 100)) %>%
+  mutate(hour_ts = floor_date(time, "hour")) %>%
+  group_by(sensor, hour_ts) %>%
+  summarise(temp_c = mean(temp_c), rh = mean(rh), readings = n(), .groups = "drop") %>%
+  filter(readings >= 3) %>%
+  mutate(date = as_date(hour_ts), hour = hour(hour_ts), month = month(hour_ts),
+         wbgt = wbgt_shade(temp_c, rh),
+         wbgt_check = wbgt_simple(temp_c, rh)) %>%
+  left_join(sensor_sites %>% select(sensor, shade), by = "sensor")
+
+workday <- sensor_hourly %>%
+  filter(month %in% summer_months, hour %in% workday_hours) %>%
+  add_count(sensor, name = "sensor_hours") %>%
+  filter(sensor_hours >= min_sensor_hours) %>%
+  mutate(loss_ref = work_loss(wbgt, reference_watts))
+summer_sensors <- sensor_hourly %>% filter(month %in% summer_months, sensor %in% workday$sensor)
+n_sensors <- n_distinct(workday$sensor)
+wbgt_corr <- cor(sensor_hourly$wbgt, sensor_hourly$wbgt_check)
+```
+```{r tab-sensor-clean}
+tibble(`Ten-minute readings` = nrow(sensor_raw), `Sensor-hours (all)` = nrow(sensor_hourly),
+       `Sensor-hours (summer workday)` = nrow(workday), Sensors = n_sensors,
+       `First day` = min(workday$date), `Last day` = max(workday$date),
+       `Correlation of WBGT methods` = wbgt_corr) %>%
+  apa_table("sensor_clean", "Sensor Data After Cleaning",
+            note = sprintf("Summer workday hours are June–September, 9:00–17:00. Sensors with fewer than %d summer workday hours are excluded.", min_sensor_hours),
+            digits = c(0, 0, 0, 0, 0, 0, 3))
+```
+
+## O\*NET work settings, physical demand, and Job Zones
+
+```{r data-onet, results = "hide"}
+wc <- read_xlsx(file.path(onet_dir, "Work Context.xlsx"))
+wa <- read_xlsx(file.path(onet_dir, "Work Activities.xlsx"))
+jz <- read_xlsx(file.path(onet_dir, "Job Zones.xlsx"))
+titles <- read_xlsx(file.path(onet_dir, "Occupation Data.xlsx")) %>%
+  transmute(soc = substr(`O*NET-SOC Code`, 1, 7), title = Title) %>% distinct(soc, .keep_all = TRUE)
+
+settings <- c(outdoor_exposed = "4.C.2.a.1.c", outdoor_covered = "4.C.2.a.1.d",
+              open_vehicle = "4.C.2.a.1.e", indoor_uncontrolled = "4.C.2.a.1.b")
+onet <- wc %>%
+  filter(`Element ID` %in% settings, `Scale ID` == "CXP") %>%
+  mutate(setting = names(settings)[match(`Element ID`, settings)],
+         days = setting_day_share[as.character(Category)] * `Data Value` / 100) %>%
+  group_by(soc = substr(`O*NET-SOC Code`, 1, 7), onet = `O*NET-SOC Code`, setting) %>%
+  summarise(days = sum(days), .groups = "drop") %>%
+  pivot_wider(names_from = setting, values_from = days) %>%
+  left_join(wa %>% filter(`Element Name` == "Performing General Physical Activities", `Scale ID` == "LV") %>%
+              select(onet = `O*NET-SOC Code`, physical_level = `Data Value`), by = "onet") %>%
+  left_join(jz %>% select(onet = `O*NET-SOC Code`, job_zone = `Job Zone`), by = "onet") %>%
+  group_by(soc) %>%
+  summarise(across(c(all_of(names(settings)), physical_level, job_zone), ~ mean(.x, na.rm = TRUE))) %>%
+  left_join(titles, by = "soc") %>%
+  mutate(code = str_remove(soc, "-"))
+```
+
+## ACS PUMS workers and the occupation crosswalk
+
+Employed civilians aged 18–64 with an occupation, 2015–2019 and 2020–2024. PUMS occupation codes are linked to O\*NET; codes with "X" or a trailing 0 take the median of the detailed occupations they cover.
+
+```{r data-pums, results = "hide"}
+read_pums <- function(file, period) {
+  if (!file.exists(file)) stop("ACS PUMS file not found: ", file,
+                               "\nSee the note at the top of this file for where to save it.", call. = FALSE)
+  have <- names(data.table::fread(file, nrows = 0))
+  want <- c("SERIALNO", "PUMA", "PWGTP", "AGEP", "SEX", "SCHL", "RAC1P", "HISP", "ESR",
+            "COW", "WAGP", "WKHP", "WKWN", "JWAP", "SOCP", "ADJINC")
+  keep <- intersect(want, have)
+  d <- data.table::fread(file, select = keep,
+                         colClasses = list(character = intersect(c("SERIALNO", "PUMA", "SOCP"), keep)))
+  d <- as_tibble(d)
+  if (!"WKWN" %in% names(d)) d$WKWN <- NA_real_
+  if (!"JWAP" %in% names(d)) d$JWAP <- NA_real_
+  d %>%
+    filter(ESR %in% c(1, 2), between(AGEP, 18, 64), str_trim(SOCP) != "",
+           !str_detect(SOCP, "^(55|9999)")) %>%
+    transmute(period, year = as.integer(substr(SERIALNO, 1, 4)),
+              puma = str_pad(PUMA, 5, pad = "0"), durham = puma %in% durham_pumas,
+              weight = PWGTP, age = AGEP, female = as.numeric(SEX == 2),
+              race = case_when(HISP != 1 ~ "Hispanic", RAC1P == 1 ~ "White", RAC1P == 2 ~ "Black",
+                               RAC1P == 6 ~ "Asian", TRUE ~ "Other"),
+              education = cut(SCHL, c(0, 15, 17, 20, 21, 24),
+                              labels = c("Less than high school", "High school", "Some college or associate",
+                                         "Bachelor's", "Graduate")),
+              college = as.numeric(SCHL >= 21),
+              employee = COW %in% 1:5, socp = str_trim(SOCP),
+              earnings = as.numeric(WAGP) * as.numeric(ADJINC) / 1e6, hours = WKHP, weeks = WKWN,
+              wage = earnings / (hours * weeks),
+              early_arrival = if_else(is.na(JWAP), NA_real_, as.numeric(JWAP <= early_arrival_max_code)))
+}
+workers_now  <- read_pums(pums_now_file, "2020-2024")
+workers_base <- read_pums(pums_base_file, "2015-2019")
+
+# Link PUMS occupation codes to O*NET (median over the detailed codes a PUMS code stands for)
+socp_link <- map_dfr(unique(c(workers_now$socp, workers_base$socp)), function(s) {
+  m <- onet %>% filter(code == s)
+  if (!nrow(m)) m <- onet %>% filter(str_detect(code, paste0("^", str_replace_all(s, "X", "\\\\d"), "$")))
+  if (!nrow(m) && str_detect(s, "0$")) m <- onet %>% filter(startsWith(code, substr(s, 1, 5)))
+  if (!nrow(m)) return(NULL)
+  m %>% summarise(across(c(all_of(names(settings)), physical_level, job_zone), ~ median(.x, na.rm = TRUE)),
+                  title = if (n() == 1) first(title) else paste0(first(title), " and related"),
+                  onet_codes = n()) %>%
+    mutate(socp = s)
+})
+acs_clean_tbl <- tibble(Sample = c("2020–2024 workers", "2015–2019 workers"),
+       `Person records` = c(nrow(workers_now), nrow(workers_base)),
+       `Durham County records` = c(sum(workers_now$durham), sum(workers_base$durham)),
+       `Occupation codes` = c(n_distinct(workers_now$socp), n_distinct(workers_base$socp)),
+       `Share linked to O*NET (%)` = 100 * c(mean(workers_now$socp %in% socp_link$socp),
+                                             mean(workers_base$socp %in% socp_link$socp)))
+```
+```{r tab-acs-clean}
+acs_clean_tbl %>%
+  apa_table("acs_clean", "ACS Microdata After Cleaning",
+            note = "Employed civilians aged 18–64 with a reported occupation.", digits = c(0, 0, 0, 0, 1))
+```
+
+# Stage 1: Measuring heat exposure
+
+WBGT is converted to lost work capacity, and each summer workday sensor-hour is decomposed into a sensor (place) effect and a date-by-hour (weather) effect:
+
+$$L_{lt} = \mu + \lambda_l + \delta_t + \varepsilon_{lt}$$
+
+```{r stage1, results = "hide"}
+fe_wbgt <- twoway_fe(workday$wbgt, workday$sensor, workday$hour_ts)
+fe_loss <- twoway_fe(workday$loss_ref, workday$sensor, workday$hour_ts)
+var_tbl <- map_dfr(list(`WBGT (°C)` = list(fe_wbgt, workday$wbgt),
+                        `EHW loss at 300 W (share)` = list(fe_loss, workday$loss_ref)),
+  function(x) {
+    f <- x[[1]]; y <- x[[2]]
+    tibble(place = var(f$place[factor(workday$sensor)]) / var(y),
+           weather = var(f$weather[factor(workday$hour_ts)]) / var(y),
+           resid = var(f$resid) / var(y), sd_place = sd(f$place))
+  }, .id = "Measure")
+
+sensor_place <- tibble(sensor = names(fe_wbgt$place), wbgt_place = as.numeric(fe_wbgt$place)) %>%
+  left_join(sensor_sites, by = "sensor")
+site_model <- lm(wbgt_place ~ svf + I(vegetation / 100) + (shade == "shaded"), data = sensor_place)
+
+hourly_profile <- summer_sensors %>%
+  filter(hour %in% 5:19) %>%
+  mutate(site = if_else(shade == "shaded", "Shade", "Sun"),
+         loss = 100 * work_loss(wbgt, reference_watts)) %>%
+  group_by(hour, site) %>%
+  summarise(wbgt = mean(wbgt), loss = mean(loss), .groups = "drop")
+peak_sun <- hourly_profile %>% filter(site == "Sun") %>% slice_max(loss, n = 1, with_ties = FALSE)
+```
+```{r fig-hourly, results = "asis", fig.height = 3.8}
+p <- hourly_profile %>%
+  pivot_longer(c(wbgt, loss), names_to = "measure") %>%
+  mutate(measure = factor(measure, levels = c("wbgt", "loss"),
+                          labels = c("WBGT (°C)", "EHW loss at 300 W (%)"))) %>%
+  ggplot(aes(hour + 0.5, value, colour = site)) +
+  annotate("rect", xmin = min(workday_hours), xmax = max(workday_hours) + 1,
+           ymin = -Inf, ymax = Inf, fill = rule, alpha = 0.6) +
+  geom_vline(xintercept = c(min(early_shift), max(early_shift) + 1), linetype = "dashed",
+             colour = ink_2, linewidth = 0.3) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.5) +
+  facet_wrap(~ measure, scales = "free_y", strip.position = "left") +
+  scale_colour_manual(values = pal_site, labels = c(Sun = "Unshaded sensors", Shade = "Shaded sensors")) +
+  scale_x_continuous(breaks = seq(6, 20, 2), labels = function(x) sprintf("%02d:00", x)) +
+  labs(x = "Hour of day (local time)", y = NULL) + strip_as_y
+apa_figure(p, "hourly", "Summer Workday Heat Stress and Lost Work Capacity by Hour of Day, Durham, 2024",
+           note = "Means over June–September sensor-hours, plotted at mid-hour. The gray band marks the standard 9:00–17:00 shift; dashed lines mark the 6:00–14:00 early shift. EHW = environmental health workability; WBGT = wet-bulb globe temperature.",
+           file = "fig_hourly_profile", height = 3.8)
+```
+```{r tab-variance}
+var_tbl %>%
+  transmute(Measure, `Place (sensor)` = 100 * place, `Weather (date-hour)` = 100 * weather,
+            Residual = 100 * resid, `SD of place effects` = sd_place) %>%
+  apa_table("variance", "Share of the Variance in Summer Workday Heat Explained by Place and Weather (%)",
+            note = "Two-way fixed-effects decomposition of summer workday sensor-hours, with sensor (place) and date-by-hour (weather) effects. The last column is in the units of each measure.",
+            digits = c(0, 1, 1, 1, 3))
+```
+```{r tab-site-model}
+apa_reg_table(list(`Place effect on WBGT (°C)` = site_model),
+  labels = c(svf = "Sky view factor (0–1)", `I(vegetation/100)` = "Vegetation share (0–1)",
+             `shade == "shaded"TRUE` = "Shaded site"),
+  id = "site_model", title = "Site Characteristics and the Place Component of Heat",
+  note = "Sensor-level regression. Heteroskedasticity-robust (HC3) standard errors are in parentheses.")
+```
+```{r fig-place, results = "asis", fig.height = 3.6}
+p <- sensor_place %>%
+  mutate(site = if_else(shade == "shaded", "Shaded sensors", "Unshaded sensors")) %>%
+  ggplot(aes(svf, wbgt_place)) +
+  geom_hline(yintercept = 0, colour = ink_2, linewidth = 0.3) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = ink_2, fill = rule, linewidth = 0.6) +
+  geom_point(aes(fill = site), shape = 21, colour = "white", size = 3.5, stroke = 0.6) +
+  scale_fill_manual(values = c(`Unshaded sensors` = pal_site[["Sun"]], `Shaded sensors` = pal_site[["Shade"]])) +
+  labs(x = "Sky view factor (0 = fully enclosed, 1 = open sky)", y = "Place effect on WBGT (°C)")
+apa_figure(p, "place", "Sensor Place Effects on WBGT by Sky View Factor",
+           note = "Each point is a sensor; its place effect is its persistent WBGT difference from the network after date-by-hour effects. The line is an OLS fit with a 95% confidence band.",
+           file = "fig_place_effects", height = 3.6)
+```
+```{r tab-hourly}
+hourly_profile %>% filter(hour %in% 6:18) %>%
+  pivot_wider(names_from = site, values_from = c(wbgt, loss)) %>%
+  transmute(Hour = sprintf("%02d:00", hour), `WBGT, unshaded (°C)` = wbgt_Sun, `WBGT, shaded (°C)` = wbgt_Shade,
+            `EHW loss at 300 W, unshaded (%)` = loss_Sun, `EHW loss at 300 W, shaded (%)` = loss_Shade) %>%
+  apa_table("hourly", "Summer Heat Stress and Lost Work Capacity by Hour of Day, June–September 2024",
+            note = "Means over summer sensor-hours beginning at the hour shown.")
+```
+
+# Stage 2: Occupational heat exposure
+
+$$L_o = p^{hot}_o \left[ s_o\, \bar{L}^{sun}(W_o) + (1 - s_o)\, \bar{L}^{shade}(W_o) \right]$$
+
+```{r stage2, results = "hide"}
+loss_curve <- function(hours) {
+  base <- summer_sensors %>% filter(hour %in% hours)
+  map_dfr(seq(200, 400, by = 5), function(w) {
+    tibble(watts = w,
+           sun = mean(work_loss(base$wbgt[base$shade == "non-shaded"], w)),
+           shade = mean(work_loss(base$wbgt[base$shade == "shaded"], w)))
+  })
+}
+curve_day <- loss_curve(workday_hours)
+curve_early <- loss_curve(early_shift)
+interp <- function(curve, col, w) approx(curve$watts, curve[[col]], xout = w)$y
+
+occupations <- socp_link %>%
+  mutate(watts = pmin(pmax(200 + (physical_level - 1) * 100 / 3, 200), 400),
+         p_sun = 1 - (1 - outdoor_exposed) * (1 - open_vehicle),
+         p_hot = 1 - (1 - outdoor_exposed) * (1 - outdoor_covered) * (1 - open_vehicle) * (1 - indoor_uncontrolled),
+         sun_weight = replace_na((outdoor_exposed + open_vehicle) /
+                                   (outdoor_exposed + open_vehicle + outdoor_covered + indoor_uncontrolled), 0),
+         ehw_loss = p_hot * (sun_weight * interp(curve_day, "sun", watts) +
+                               (1 - sun_weight) * interp(curve_day, "shade", watts)),
+         ehw_loss_early = p_hot * (sun_weight * interp(curve_early, "sun", watts) +
+                                     (1 - sun_weight) * interp(curve_early, "shade", watts)),
+         ehw_pp = 100 * ehw_loss,
+         setting = factor(case_when(p_sun >= outdoor_threshold ~ "Outdoor",
+                                    p_hot >= semi_outdoor_threshold ~ "Semi-outdoor",
+                                    TRUE ~ "Indoor"), levels = c("Outdoor", "Semi-outdoor", "Indoor")),
+         family = substr(socp, 1, 2))
+
+add_occ <- function(w) w %>% inner_join(occupations %>% select(socp, title, ehw_loss, ehw_loss_early, ehw_pp,
+                                                              setting, family, job_zone, watts, p_hot), by = "socp")
+workers_now  <- add_occ(workers_now)
+workers_base <- add_occ(workers_base)
+wage_sample  <- workers_now %>% filter(employee, earnings > 0, between(wage, 5, 200), !is.na(weeks)) %>%
+  mutate(ln_wage = log(wage), job_zone_f = factor(round(job_zone)))
+
+settings_tbl <- workers_now %>%
+  group_by(Setting = setting) %>%
+  summarise(Occupations = n_distinct(socp),
+            `NC workers` = sum(weight), `Durham workers` = sum(weight[durham]),
+            `Mean EHW loss (%)` = weighted.mean(ehw_pp, weight),
+            `Mean workload (W)` = weighted.mean(watts, weight), .groups = "drop") %>%
+  left_join(wage_sample %>% group_by(Setting = setting) %>%
+              summarise(`Median hourly wage (USD)` = wtd_median(wage, weight)), by = "Setting")
+hot_share_nc <- with(workers_now, sum(weight[setting != "Indoor"]) / sum(weight))
+hot_share_dur <- with(filter(workers_now, durham), sum(weight[setting != "Indoor"]) / sum(weight))
+ehw_by_setting <- setNames(settings_tbl$`Mean EHW loss (%)`, as.character(settings_tbl$Setting))
+
+workday_sites <- summer_sensors %>% filter(hour %in% workday_hours) %>%
+  mutate(site = if_else(shade == "shaded", "Shade", "Sun"))
+marginal_damage_tbl <- crossing(Site = c("Sun", "Shade"), Watts = c(200, 300, 400)) %>%
+  mutate(`Mean EHW loss (%)` = map2_dbl(Site, Watts, ~ 100 * mean(work_loss(workday_sites$wbgt[workday_sites$site == .x], .y))),
+         `Added loss from 1 °C more WBGT (pp)` = map2_dbl(Site, Watts, function(s, w) {
+           x <- workday_sites$wbgt[workday_sites$site == s]
+           100 * mean(work_loss(x + 1, w) - work_loss(x, w))
+         })) %>%
+  arrange(desc(Site), Watts) %>% rename(`Workload (W)` = Watts)
+md_sun_300 <- marginal_damage_tbl %>% filter(Site == "Sun", `Workload (W)` == 300) %>% pull(`Added loss from 1 °C more WBGT (pp)`)
+md_sun_400 <- marginal_damage_tbl %>% filter(Site == "Sun", `Workload (W)` == 400) %>% pull(`Added loss from 1 °C more WBGT (pp)`)
+```
+```{r fig-damage, results = "asis", fig.height = 3.8}
+wbgt_range <- quantile(workday_sites$wbgt, c(0.05, 0.95))
+p <- crossing(watts = c(200, 300, 400), wbgt = seq(15, 38, by = 0.1)) %>%
+  mutate(loss = 100 * work_loss(wbgt, watts),
+         marginal = 100 * (work_loss(wbgt + 0.05, watts) - work_loss(wbgt - 0.05, watts)) / 0.1,
+         Workload = factor(watts, levels = c(200, 300, 400), labels = names(pal_watts))) %>%
+  pivot_longer(c(loss, marginal), names_to = "measure") %>%
+  mutate(measure = factor(measure, levels = c("loss", "marginal"),
+                          labels = c("Work capacity lost (%)", "Marginal damage (pp per °C)"))) %>%
+  ggplot(aes(wbgt, value, colour = Workload)) +
+  annotate("rect", xmin = wbgt_range[1], xmax = wbgt_range[2], ymin = -Inf, ymax = Inf, fill = rule, alpha = 0.6) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ measure, scales = "free_y", strip.position = "left") +
+  scale_colour_manual(values = pal_watts) +
+  labs(x = "Wet-bulb globe temperature (°C)", y = NULL) + strip_as_y
+apa_figure(p, "damage", "Work Capacity Lost to Heat and the Marginal Damage of Heat, by Workload",
+           note = "Work capacity function of Kjellstrom et al. (2018). Marginal damage is the added capacity lost per additional degree of WBGT. The gray band spans the middle 90% of summer workday WBGT readings in the Durham network.",
+           file = "fig_marginal_damage", height = 3.8)
+```
+```{r tab-marginal-damage}
+marginal_damage_tbl %>% mutate(Site = recode(Site, Sun = "Unshaded", Shade = "Shaded")) %>%
+  apa_table("marginal_damage", "Marginal Damage of Heat: Workday EHW Loss and the Added Loss From One More Degree of WBGT",
+            note = "Means over summer 2024 workday sensor-hours.", digits = c(0, 0, 2, 2))
+```
+```{r fig-workload, results = "asis", fig.height = 3.6}
+p <- bind_rows(`Standard shift (9:00–17:00)` = curve_day, `Early shift (6:00–14:00)` = curve_early, .id = "shift") %>%
+  pivot_longer(c(sun, shade), names_to = "site") %>%
+  mutate(site = if_else(site == "sun", "Unshaded sensors", "Shaded sensors"),
+         shift = factor(shift, levels = c("Standard shift (9:00–17:00)", "Early shift (6:00–14:00)"))) %>%
+  ggplot(aes(watts, 100 * value, colour = site, linetype = shift)) +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(`Unshaded sensors` = pal_site[["Sun"]], `Shaded sensors` = pal_site[["Shade"]])) +
+  scale_linetype_manual(values = c("solid", "dashed")) +
+  guides(colour = guide_legend(order = 1, ncol = 1), linetype = guide_legend(order = 2, ncol = 1)) +
+  labs(x = "Metabolic workload (W)", y = "Mean EHW loss (%)")
+apa_figure(p, "workload", "Mean Summer EHW Loss by Workload, Site Shading, and Shift",
+           note = "The vertical gap between each pair of lines is the work capacity an early shift recovers at that workload.",
+           file = "fig_loss_by_workload", height = 3.6)
+```
+```{r tab-settings}
+settings_tbl %>% mutate(Setting = as.character(Setting)) %>%
+  apa_table("settings", "Outdoor, Semi-Outdoor, and Indoor Work in North Carolina, 2020–2024",
+            note = "Person-weighted estimates for employed civilians aged 18–64. Median hourly wages are for the wage sample. EHW = environmental health workability.",
+            digits = c(0, 0, 0, 0, 2, 0, 2))
+```
+```{r fig-occupations, results = "asis", fig.height = 4.4}
+occ_size <- workers_now %>% group_by(socp) %>% summarise(workers = sum(weight), .groups = "drop")
+occ_plot <- occupations %>% inner_join(occ_size, by = "socp")
+occ_labels <- occ_plot %>% filter(setting != "Indoor") %>% slice_max(workers, n = 6)
+p <- ggplot(occ_plot, aes(watts, ehw_pp)) +
+  geom_point(aes(fill = setting, size = workers), shape = 21, colour = "white", stroke = 0.4, alpha = 0.85) +
+  geom_text(data = occ_labels, aes(label = str_trunc(title, 34)), size = 2.9,
+            hjust = 0, nudge_x = 4, check_overlap = TRUE) +
+  scale_fill_manual(values = pal_setting) +
+  scale_size_area(max_size = 9) +
+  scale_x_continuous(limits = c(200, 445)) +
+  guides(fill = guide_legend(override.aes = list(size = 4)), size = "none") +
+  labs(x = "Metabolic workload (W)", y = "Occupational EHW loss (%)")
+apa_figure(p, "occupations", "Occupational Heat Exposure by Workload and Work Setting",
+           note = "Each point is an ACS occupation code, sized by North Carolina employment in 2020–2024. The six largest outdoor and semi-outdoor occupations are labeled.",
+           file = "fig_occupations", height = 4.4)
+```
+```{r tab-durham-occ}
+workers_now %>% filter(durham, setting != "Indoor") %>%
+  group_by(socp, title, setting) %>%
+  summarise(workers = sum(weight), ehw = first(ehw_pp), watts = first(watts), .groups = "drop") %>%
+  arrange(desc(workers)) %>% slice_head(n = 15) %>%
+  transmute(Occupation = title, Setting = as.character(setting), `Durham workers` = workers,
+            `Workload (W)` = watts, `EHW loss (%)` = ehw) %>%
+  apa_table("durham_occ", "The 15 Largest Outdoor and Semi-Outdoor Occupations Among Durham County Residents, 2020–2024",
+            note = "Person-weighted ACS estimates. EHW = environmental health workability.", digits = c(0, 0, 0, 0, 2))
+```
+
+# Stage 3: Occupational sorting and exposure equity
+
+$$L_{o(i)} = \alpha + \sum_g \gamma_g \,\text{Race}_{gi} + \mathbf{X}_i'\boldsymbol{\eta} + \phi_{p(i)} + \varepsilon_i$$
+
+Standard errors are clustered by occupation throughout.
+
+```{r stage3, results = "hide"}
+race_levels <- c("White", "Black", "Hispanic", "Asian", "Other")
+workers_now <- workers_now %>% mutate(race = factor(race, levels = race_levels))
+
+horizontal <- workers_now %>%
+  filter(race %in% c("White", "Black", "Hispanic")) %>%
+  group_by(Education = education, race) %>%
+  summarise(ehw = weighted.mean(ehw_pp, weight), .groups = "drop") %>%
+  pivot_wider(names_from = race, values_from = ehw) %>%
+  mutate(`Black–white gap` = Black - White, `Hispanic–white gap` = Hispanic - White)
+
+race_exposure <- bind_rows(
+  workers_now %>% mutate(Area = "North Carolina"),
+  workers_now %>% filter(durham) %>% mutate(Area = "Durham County")) %>%
+  filter(race %in% c("White", "Black", "Hispanic")) %>%
+  group_by(Area, race) %>%
+  summarise(ehw = weighted.mean(ehw_pp, weight),
+            outdoor = 100 * weighted.mean(setting != "Indoor", weight), .groups = "drop")
+
+sorting_data <- workers_now %>% mutate(age2 = age^2 / 100)
+sort1 <- lm_cl(ehw_pp ~ race, sorting_data, cluster = "socp")
+sort2 <- lm_cl(ehw_pp ~ race + education + age + age2 + female + factor(puma), sorting_data, cluster = "socp")
+sort3 <- lm_cl(ehw_pp ~ race * college + age + age2 + female + factor(puma), sorting_data, cluster = "socp")
+sort4 <- lm_cl(ehw_pp ~ race + education + age + age2 + female + factor(puma),
+               sorting_data %>% filter(durham), cluster = "socp")
+b_black <- coef_of(sort2, "raceBlack"); b_hisp <- coef_of(sort2, "raceHispanic")
+lat_black <- coef_of(sort3, "raceBlack:college"); lat_hisp <- coef_of(sort3, "raceHispanic:college")
+b_black_durham <- coef_of(sort4, "raceBlack"); b_hisp_durham <- coef_of(sort4, "raceHispanic")
+
+vertical <- bind_rows(
+  tibble(Area = "North Carolina", d = list(wage_sample)),
+  tibble(Area = "Durham County", d = list(wage_sample %>% filter(durham)))) %>%
+  mutate(ci = map_dbl(d, ~ concentration_index(.x$ehw_pp, .x$wage, .x$weight)),
+         Workers = map_int(d, nrow)) %>% select(-d)
+
+hot_workers <- workers_now %>% filter(setting != "Indoor", !is.na(early_arrival)) %>% mutate(age2 = age^2 / 100)
+early_desc <- hot_workers %>% filter(race %in% c("White", "Black", "Hispanic")) %>%
+  group_by(Race = race) %>%
+  summarise(`Arrive before 7 a.m. (%)` = 100 * weighted.mean(early_arrival, weight),
+            `Mean EHW loss (%)` = weighted.mean(ehw_pp, weight),
+            `Sample records` = n(), .groups = "drop") %>%
+  mutate(Race = as.character(Race))
+early_model <- lm_cl(early_arrival ~ race + ehw_pp + education + age + age2 + female + factor(puma),
+                     hot_workers, cluster = "socp")
+```
+```{r fig-horizontal, results = "asis", fig.height = 3.4}
+p <- workers_now %>%
+  filter(race %in% names(pal_race), !is.na(education)) %>%
+  group_by(education, race) %>%
+  summarise(ehw = weighted.mean(ehw_pp, weight), .groups = "drop") %>%
+  mutate(race = factor(race, levels = names(pal_race))) %>%
+  ggplot(aes(ehw, fct_rev(education))) +
+  geom_line(aes(group = education), colour = rule, linewidth = 1.6) +
+  geom_point(aes(fill = race), shape = 21, colour = "white", size = 3.8, stroke = 0.6) +
+  scale_fill_manual(values = pal_race, labels = c(White = "White, non-Hispanic", Black = "Black, non-Hispanic", Hispanic = "Hispanic")) +
+  labs(x = "Mean occupational EHW loss (%)", y = "Educational attainment")
+apa_figure(p, "horizontal", "Mean Occupational Heat Exposure by Race and Ethnicity Within Education Groups",
+           note = sprintf("Person-weighted means for North Carolina workers, 2020–2024. Horizontal equity holds if the points in each row coincide. Values are reported in %s.", tn("horizontal")),
+           file = "fig_horizontal_equity", height = 3.4)
+```
+```{r tab-horizontal}
+horizontal %>% mutate(Education = as.character(Education)) %>%
+  apa_table("horizontal", "Mean Occupational EHW Loss (%) by Race and Ethnicity Within Education Groups",
+            note = "Person-weighted North Carolina workers, 2020–2024.")
+```
+```{r tab-race-exposure}
+race_exposure %>%
+  pivot_wider(names_from = race, values_from = c(ehw, outdoor)) %>%
+  transmute(Area, `EHW loss, White (%)` = ehw_White, `EHW loss, Black (%)` = ehw_Black,
+            `EHW loss, Hispanic (%)` = ehw_Hispanic,
+            `In hot work, White (%)` = outdoor_White, `In hot work, Black (%)` = outdoor_Black,
+            `In hot work, Hispanic (%)` = outdoor_Hispanic) %>%
+  apa_table("race_exposure", "Heat Exposure by Race and Ethnicity, North Carolina and Durham County, 2020–2024",
+            note = "Person-weighted. \"In hot work\" is the share of workers in outdoor or semi-outdoor occupations. White and Black exclude Hispanic workers.")
+```
+```{r tab-sorting}
+apa_reg_table(list(`(1)` = sort1, `(2)` = sort2, `(3)` = sort3, `(4)` = sort4),
+  labels = c(raceBlack = "Black", raceHispanic = "Hispanic", raceAsian = "Asian", raceOther = "Other race",
+             college = "Bachelor's degree or more",
+             `raceBlack:college` = "Black × bachelor's degree", `raceHispanic:college` = "Hispanic × bachelor's degree"),
+  id = "sorting", title = "Sorting Regressions: Occupational EHW Loss (pp) on Race and Ethnicity",
+  add_rows = list(`Education controls` = c("No", "Yes", "Degree only", "Yes"),
+                  `Age, age², and sex` = c("No", "Yes", "Yes", "Yes"),
+                  `Area (PUMA) fixed effects` = c("No", "Yes", "Yes", "Yes"),
+                  Sample = c("NC", "NC", "NC", "Durham")),
+  note = "The reference group is non-Hispanic white workers. Columns 1–3 use North Carolina workers, 2020–2024; column 4 uses Durham County residents. Standard errors, clustered by occupation, are in parentheses.")
+```
+```{r fig-sorting-coef, results = "asis", fig.height = 3.2}
+p <- imap_dfr(list(`Race only` = sort1, `With controls` = sort2, `Durham, with controls` = sort4),
+              ~ robust_coefs(.x) %>% filter(term %in% c("raceBlack", "raceHispanic")) %>% mutate(model = .y)) %>%
+  mutate(race = factor(recode(term, raceBlack = "Black", raceHispanic = "Hispanic"), levels = names(pal_race)),
+         model = factor(model, levels = rev(c("Race only", "With controls", "Durham, with controls")))) %>%
+  ggplot(aes(estimate, model, colour = race)) +
+  geom_vline(xintercept = 0, colour = ink_2, linewidth = 0.3) +
+  geom_pointrange(aes(xmin = estimate - 1.96 * std.error, xmax = estimate + 1.96 * std.error),
+                  linewidth = 0.7, size = 0.45) +
+  facet_wrap(~ race) +
+  scale_colour_manual(values = pal_race, guide = "none") +
+  labs(x = "Difference in EHW loss from white workers (pp)", y = "Specification")
+apa_figure(p, "sorting_coef", "Race and Ethnicity Gaps in Occupational Heat Exposure Across Specifications",
+           note = sprintf("Point estimates from columns 1, 2, and 4 of %s, with 95%% confidence intervals clustered by occupation.", tn("sorting")),
+           file = "fig_sorting_coefficients", height = 3.2)
+```
+```{r fig-concentration, results = "asis", fig.width = 5.5, fig.height = 4.8}
+p <- bind_rows(`North Carolina` = with(wage_sample, conc_curve(ehw_pp, wage, weight)),
+               `Durham County` = with(filter(wage_sample, durham), conc_curve(ehw_pp, wage, weight)),
+               .id = "area") %>%
+  mutate(area = factor(area, levels = names(pal_area))) %>%
+  ggplot(aes(people, heat, colour = area)) +
+  geom_abline(slope = 1, intercept = 0, colour = ink_2, linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = pal_area) +
+  scale_x_continuous(labels = scales::label_percent()) + scale_y_continuous(labels = scales::label_percent()) +
+  coord_equal() +
+  labs(x = "Cumulative share of workers, lowest wage first", y = "Cumulative share of EHW loss")
+apa_figure(p, "concentration", "Concentration Curves of Occupational Heat Exposure by Hourly Wage",
+           note = "Wage workers ranked from lowest to highest hourly wage. A curve above the diagonal indicates that heat exposure falls disproportionately on lower-paid workers; the concentration index is twice the area between the diagonal and the curve, taken as negative when the curve lies above the diagonal.",
+           file = "fig_concentration_curves", width = 5.5, height = 4.8)
+```
+```{r tab-vertical}
+vertical %>% transmute(Area, `Concentration index` = ci, `Sample records` = Workers) %>%
+  apa_table("vertical", "Vertical Equity: Concentration of Occupational Heat Exposure by Hourly Wage",
+            note = "A negative index indicates that heat exposure is concentrated among lower-paid workers.",
+            digits = c(0, 3, 0))
+```
+```{r tab-early-desc}
+early_desc %>%
+  apa_table("early_desc", "Early Starts Among Outdoor and Semi-Outdoor Workers Who Commute, 2020–2024",
+            note = "Person-weighted. Early start is arrival at work before 7:00 a.m.", digits = c(0, 2, 2, 0))
+```
+```{r tab-early-model}
+apa_reg_table(list(`Arrives before 7 a.m. (0/1)` = early_model),
+  labels = c(raceBlack = "Black", raceHispanic = "Hispanic", ehw_pp = "Occupational EHW loss (pp)"),
+  id = "early_model", title = "Access to Cooler Hours: Linear Probability of an Early Start",
+  add_rows = list(`Education, age, age², sex, and area` = "Yes"),
+  note = "Outdoor and semi-outdoor workers who commute. Standard errors, clustered by occupation, are in parentheses.")
+```
+
+# Stage 4: Compensation for heat
+
+$$\ln w_{i} = \alpha + \beta L_{o(i)} + \sum_g \beta_g \left(L_{o(i)} \times \text{Race}_{gi}\right) + \mathbf{X}_i'\boldsymbol{\eta} + \mu_{z(o)} + \phi_{f(o)} + \psi_{p(i)} + \tau_{t(i)} + \varepsilon_i$$
+
+```{r stage4, results = "hide"}
+hot_wage <- wage_sample %>% filter(setting != "Indoor") %>%
+  mutate(race = factor(race, levels = race_levels), age2 = age^2 / 100)
+all_wage <- wage_sample %>% mutate(race = factor(race, levels = race_levels), age2 = age^2 / 100)
+
+controls <- "race + education + age + age2 + female + job_zone_f + family + factor(puma) + factor(year)"
+wage1 <- lm_cl(ln_wage ~ ehw_pp, hot_wage, cluster = "socp")
+wage2 <- lm_cl(as.formula(paste("ln_wage ~ ehw_pp +", controls)), hot_wage, cluster = "socp")
+wage3 <- lm_cl(as.formula(paste("ln_wage ~ ehw_pp * race +", str_remove(controls, "race \\+ "))), hot_wage, cluster = "socp")
+wage4 <- lm_cl(as.formula(paste("ln_wage ~ ehw_pp +", controls)), all_wage, cluster = "socp")
+wage5 <- lm_cl(as.formula(paste("ln_wage ~ ehw_pp * race +", str_remove(controls, "race \\+ "))),
+               hot_wage %>% filter(durham), cluster = "socp")
+
+premium_by_race <- bind_rows(
+  White = lincom(wage3, "ehw_pp"),
+  Black = lincom(wage3, c("ehw_pp", "ehw_pp:raceBlack")),
+  Hispanic = lincom(wage3, c("ehw_pp", "ehw_pp:raceHispanic")), .id = "group")
+oster <- oster_bound(wage1, wage2, "ehw_pp")
+wage_premium <- coef_of(wage2, "ehw_pp")
+int_black <- coef_of(wage3, "ehw_pp:raceBlack"); int_hisp <- coef_of(wage3, "ehw_pp:raceHispanic")
+
+oews <- read_xlsx(oews_file, sheet = "Durham OEWS") %>%
+  transmute(code = str_remove(str_extract(as.character(`Occupational Code`), "\\d{2}-\\d{4}"), "-"),
+            employment = parse_number(as.character(Employment)),
+            wage = parse_number(as.character(`Hourly wage; mean`))) %>%
+  filter(!str_detect(code, "0000$"), !is.na(wage), !is.na(employment)) %>%
+  inner_join(onet %>% select(code, soc), by = "code") %>%
+  inner_join(occupations %>% filter(onet_codes == 1) %>% transmute(soc = paste0(substr(socp, 1, 2), "-", substr(socp, 3, 6)),
+                                                                  ehw_pp, job_zone, family), by = "soc") %>%
+  mutate(ln_wage = log(wage), job_zone_f = factor(round(job_zone)))
+oews1 <- lm_cl(ln_wage ~ ehw_pp + job_zone_f + family, oews)
+oews2 <- lm_cl(ln_wage ~ ehw_pp + job_zone_f + family, oews, weights = "employment")
+```
+```{r tab-wage}
+apa_reg_table(list(`(1)` = wage1, `(2)` = wage2, `(3)` = wage3, `(4)` = wage4, `(5)` = wage5),
+  labels = c(ehw_pp = "EHW loss (pp)", `ehw_pp:raceBlack` = "EHW loss × Black",
+             `ehw_pp:raceHispanic` = "EHW loss × Hispanic", raceBlack = "Black", raceHispanic = "Hispanic"),
+  id = "wage", title = "The Wage Heat Premium: Log Hourly Wage on Occupational EHW Loss",
+  add_rows = list(`Worker controls` = c("No", "Yes", "Yes", "Yes", "Yes"),
+                  `Job Zone and occupation-family fixed effects` = c("No", "Yes", "Yes", "Yes", "Yes"),
+                  `Area and year fixed effects` = c("No", "Yes", "Yes", "Yes", "Yes"),
+                  Sample = c("Hot work, NC", "Hot work, NC", "Hot work, NC", "All work, NC", "Hot work, Durham")),
+  note = "\"Hot work\" is outdoor and semi-outdoor occupations. Worker controls are race and ethnicity, education, age, age squared, and sex. Standard errors, clustered by occupation, are in parentheses.",
+  digits = 4)
+```
+```{r tab-premium-race}
+premium_by_race %>%
+  transmute(Group = group, `Premium (log points per pp)` = estimate, SE = std.error, `p value` = p.value,
+            `Wage change per pp (%)` = 100 * (exp(estimate) - 1)) %>%
+  apa_table("premium_race", "The Wage Heat Premium by Race and Ethnicity",
+            note = sprintf("Linear combinations of coefficients from column 3 of %s. Standard errors are clustered by occupation.", tn("wage")),
+            digits = c(0, 4, 4, 3, 2))
+```
+```{r fig-hedonic, results = "asis", fig.height = 3.9}
+heat_range <- seq(0, quantile(hot_wage$ehw_pp, 0.95, na.rm = TRUE), length.out = 100)
+hedonic <- premium_by_race %>%
+  mutate(group = factor(group, levels = names(pal_race))) %>%
+  crossing(ehw = heat_range) %>%
+  mutate(diff = 100 * (exp(estimate * ehw) - 1),
+         lo = 100 * (exp((estimate - 1.96 * std.error) * ehw) - 1),
+         hi = 100 * (exp((estimate + 1.96 * std.error) * ehw) - 1))
+p <- ggplot(hedonic, aes(ehw, diff)) +
+  geom_hline(yintercept = 0, colour = ink_2, linewidth = 0.3) +
+  geom_ribbon(aes(ymin = lo, ymax = hi, fill = group), alpha = 0.12) +
+  geom_line(aes(colour = group), linewidth = 0.8) +
+  scale_colour_manual(values = pal_race) + scale_fill_manual(values = pal_race) +
+  labs(x = "Occupational EHW loss (pp)", y = "Wage difference from a job\nwith no heat loss (%)")
+apa_figure(p, "hedonic", "Hedonic Wage Curves for Heat by Race and Ethnicity",
+           note = sprintf("Implied by column 3 of %s, holding controls fixed. The slope of each curve is that group's marginal price of heat. Bands are 95%% confidence intervals clustered by occupation; curves extend to the 95th percentile of EHW loss among outdoor and semi-outdoor workers.", tn("wage")),
+           file = "fig_hedonic_wage_curves", height = 3.9)
+```
+```{r fig-added-variable, results = "asis", fig.height = 3.9}
+av_data <- hot_wage %>%
+  select(socp, ln_wage, ehw_pp, race, education, age, age2, female, job_zone_f, family, puma, year) %>%
+  drop_na()
+ctrl_rhs <- as.formula(paste("~", controls))
+av_data <- av_data %>%
+  mutate(r_wage = resid(lm(update(ctrl_rhs, ln_wage ~ .), data = av_data)),
+         r_heat = resid(lm(update(ctrl_rhs, ehw_pp ~ .), data = av_data)) + mean(ehw_pp))
+av_occ <- av_data %>% group_by(socp) %>%
+  summarise(r_wage = mean(r_wage), r_heat = mean(r_heat), records = n(), .groups = "drop")
+p <- ggplot(av_occ, aes(r_heat, r_wage)) +
+  geom_hline(yintercept = 0, colour = ink_2, linewidth = 0.3) +
+  geom_point(aes(size = records), shape = 21, fill = pal_setting[["Outdoor"]], colour = "white",
+             stroke = 0.4, alpha = 0.8) +
+  geom_smooth(aes(weight = records), method = "lm", formula = y ~ x, colour = ink, fill = rule, linewidth = 0.7) +
+  scale_size_area(max_size = 8, guide = "none") +
+  labs(x = "Occupational EHW loss net of controls (pp, recentered at the mean)",
+       y = "Log hourly wage net of controls")
+apa_figure(p, "added_variable", "The Wage Heat Premium Net of Controls",
+           note = sprintf("Added-variable plot for column 2 of %s. Log wages and EHW loss are each residualized on all controls; points are occupation means of the residuals, sized by number of sample records. The fitted line's slope is the column 2 premium.", tn("wage")),
+           file = "fig_added_variable", height = 3.9)
+```
+```{r tab-oster}
+oster %>%
+  transmute(`β, uncontrolled` = beta_uncontrolled, `β, controlled` = beta_controlled,
+            `R², uncontrolled` = R2_uncontrolled, `R², controlled` = R2_controlled, `R max` = R_max,
+            `β* (δ = 1)` = beta_star_delta1, `δ for β = 0` = delta_for_zero) %>%
+  apa_table("oster", "Oster Bound for the Wage Heat Premium",
+            note = sprintf("Columns 1 and 2 of %s. R max is 1.3 times the controlled R². δ for β = 0 is how much stronger selection on unobservables would need to be than selection on observables to eliminate the premium.", tn("wage")),
+            digits = 4)
+```
+```{r tab-oews}
+apa_reg_table(list(Unweighted = oews1, `Employment-weighted` = oews2), labels = c(ehw_pp = "EHW loss (pp)"),
+  id = "oews", title = "Employer-Reported Wages: Durham–Chapel Hill OEWS, 2024",
+  add_rows = list(`Job Zone and occupation-family fixed effects` = c("Yes", "Yes")),
+  note = "Occupation-level regressions of log mean hourly wage. Heteroskedasticity-robust (HC3) standard errors are in parentheses.",
+  digits = 4)
+```
+```{r fig-oews, results = "asis", fig.height = 3.8}
+p <- ggplot(oews, aes(ehw_pp, wage)) +
+  geom_point(aes(size = employment, fill = family %in% c("37", "45", "47", "49", "53")),
+             shape = 21, colour = "white", stroke = 0.4, alpha = 0.85) +
+  geom_smooth(aes(weight = employment), method = "lm", formula = y ~ x, colour = ink, fill = rule, linewidth = 0.7) +
+  scale_fill_manual(values = c(`TRUE` = pal_setting[["Outdoor"]], `FALSE` = pal_setting[["Semi-outdoor"]]),
+                    labels = c(`TRUE` = "Construction, extraction, farming, maintenance, grounds, and transportation",
+                               `FALSE` = "Other occupations")) +
+  scale_size_area(max_size = 8, guide = "none") +
+  scale_y_log10(labels = usd) +
+  guides(fill = guide_legend(ncol = 1, override.aes = list(size = 4))) +
+  labs(x = "Occupational EHW loss (pp)", y = "Mean hourly wage (USD, log scale)")
+apa_figure(p, "oews", "Durham Employer-Reported Wages by Occupational Heat Exposure",
+           note = sprintf("Occupations sized by Durham–Chapel Hill employment. The line is the employment-weighted fit without the fixed effects of %s.", tn("oews")),
+           file = "fig_oews_check", height = 3.8)
+```
+
+# Stage 5: Growth and occupational tipping
+
+$$\Delta W_{o} = \delta\, \mathbb{1}\left[m_{o} > m^{*}\right] + f(m_{o} - m^{*}) + e_{o}$$
+
+The tipping point is located on a random two-thirds of occupations and the discontinuity is estimated on the held-out third; 200 splits.
+
+```{r stage5, results = "hide"}
+both <- bind_rows(workers_base, workers_now %>% mutate(race = as.character(race)))
+
+growth_tbl <- both %>% filter(durham) %>%
+  mutate(race = if_else(race %in% c("White", "Black", "Hispanic"), race, "Asian or other")) %>%
+  group_by(Setting = setting, period, race) %>%
+  summarise(workers = sum(weight), .groups = "drop") %>%
+  group_by(Setting, period) %>% mutate(total = sum(workers)) %>% ungroup() %>%
+  pivot_wider(names_from = period, values_from = c(workers, total)) %>%
+  transmute(Setting = as.character(Setting), Race = race,
+            `Workers, 2015–2019` = `workers_2015-2019`, `Workers, 2020–2024` = `workers_2020-2024`,
+            `Growth (%)` = 100 * (`workers_2020-2024` / `workers_2015-2019` - 1),
+            `Share, 2015–2019 (%)` = 100 * `workers_2015-2019` / `total_2015-2019`,
+            `Share, 2020–2024 (%)` = 100 * `workers_2020-2024` / `total_2020-2024`)
+
+occ_panel <- both %>%
+  group_by(socp, period) %>%
+  summarise(total = sum(weight), white = sum(weight[race == "White"]), records = n(), .groups = "drop") %>%
+  pivot_wider(names_from = period, values_from = c(total, white, records)) %>%
+  filter(`records_2015-2019` >= 50, !is.na(`total_2020-2024`)) %>%
+  transmute(socp, base = `total_2015-2019`,
+            m = 1 - `white_2015-2019` / `total_2015-2019`,
+            dW = 100 * (`white_2020-2024` - `white_2015-2019`) / `total_2015-2019`,
+            dTotal = 100 * (`total_2020-2024` / `total_2015-2019` - 1)) %>%
+  filter(abs(dW) <= 200) %>%
+  left_join(occupations %>% select(socp, ehw_pp, setting), by = "socp")
+
+grid <- seq(0.05, 0.60, by = 0.01)
+one_split <- function() {
+  idx <- sample(nrow(occ_panel), floor(2 / 3 * nrow(occ_panel)))
+  r2 <- map_dbl(grid, ~ { x <- as.numeric(occ_panel$m[idx] > .x)
+                          if (length(unique(x)) < 2) NA else summary(lm(occ_panel$dW[idx] ~ x))$r.squared })
+  m_star <- grid[which.max(r2)]
+  hold <- occ_panel[-idx, ] %>% mutate(above = as.numeric(m > m_star), mc = m - m_star)
+  if (length(unique(hold$above)) < 2) return(tibble(m_star = m_star, delta = NA, se = NA))
+  ct <- robust_coefs(lm(dW ~ above + poly(mc, 2, raw = TRUE), data = hold)) %>% filter(term == "above")
+  tibble(m_star = m_star, delta = ct$estimate, se = ct$std.error)
+}
+set.seed(1970)
+splits <- map_dfr(1:200, ~ one_split())
+m_star <- median(splits$m_star)
+tipping <- tibble(estimate = median(splits$delta, na.rm = TRUE), std.error = median(splits$se, na.rm = TRUE),
+                  m_star = m_star, share_negative = mean(splits$delta < 0, na.rm = TRUE),
+                  share_significant = mean(splits$delta / splits$se < -1.96, na.rm = TRUE),
+                  occupations = nrow(occ_panel))
+occ_panel <- occ_panel %>% mutate(past_tipping = m > m_star)
+tip_heat <- lm_cl(ehw_pp ~ past_tipping, occ_panel, weights = "base")
+```
+```{r tab-growth}
+growth_tbl %>%
+  apa_table("growth", "Durham County Workers by Work Setting and Race or Ethnicity, 2015–2019 and 2020–2024",
+            note = "Person-weighted ACS estimates for Durham County residents. Shares are within each work setting and period.",
+            digits = c(0, 0, 0, 0, 1, 1, 1))
+```
+```{r tab-tipping}
+tipping %>%
+  transmute(`Discontinuity (pp)` = estimate, `SE (median)` = std.error, `Tipping point (minority share)` = m_star,
+            `Splits negative (%)` = 100 * share_negative, `Splits significant (%)` = 100 * share_significant,
+            Occupations = occupations) %>%
+  apa_table("tipping", "Occupational Tipping: Change in White Employment, 2015–2019 to 2020–2024",
+            note = "Medians over 200 random sample splits. The tipping point is located on two-thirds of occupations and the discontinuity is estimated on the remaining third. \"Significant\" means negative at the 5% level.",
+            digits = c(3, 3, 2, 1, 1, 0))
+```
+```{r fig-tipping, results = "asis", fig.height = 4.2}
+tip_bins <- occ_panel %>%
+  mutate(decile = ntile(m, 10)) %>%
+  group_by(decile) %>%
+  summarise(m = weighted.mean(m, base), dW = weighted.mean(dW, base), .groups = "drop")
+p <- ggplot(occ_panel, aes(m, dW)) +
+  geom_hline(yintercept = 0, colour = ink_2, linewidth = 0.3) +
+  geom_point(aes(size = base, fill = setting), shape = 21, colour = "white", stroke = 0.4, alpha = 0.75) +
+  geom_line(data = tip_bins, colour = ink, linewidth = 0.7) +
+  geom_point(data = tip_bins, colour = ink, size = 2) +
+  geom_vline(xintercept = m_star, linetype = "dashed", colour = ink, linewidth = 0.4) +
+  annotate("text", x = m_star, y = Inf, label = sprintf("  m* = %.2f", m_star), hjust = 0, vjust = 1.5) +
+  scale_fill_manual(values = pal_setting) +
+  scale_size_area(max_size = 8, guide = "none") +
+  scale_x_continuous(labels = scales::label_percent()) +
+  guides(fill = guide_legend(override.aes = list(size = 4))) +
+  labs(x = "Minority share of the occupation, 2015–2019",
+       y = "Change in white employment\n(% of 2015–2019 employment)")
+apa_figure(p, "tipping", "Change in White Employment by an Occupation's Initial Minority Share",
+           note = "Each point is an occupation, sized by 2015–2019 employment. The dark line joins employment-weighted means within deciles of the minority share; the dashed line marks the median tipping point across 200 sample splits.",
+           file = "fig_tipping_scatter", height = 4.2)
+```
+```{r fig-splits, results = "asis", fig.height = 3.3}
+split_long <- splits %>%
+  select(`Tipping point (minority share)` = m_star, `Discontinuity (pp of base-period employment)` = delta) %>%
+  pivot_longer(everything(), names_to = "measure") %>%
+  filter(!is.na(value)) %>%
+  mutate(measure = factor(measure, levels = c("Tipping point (minority share)", "Discontinuity (pp of base-period employment)")))
+p <- ggplot(split_long, aes(value)) +
+  geom_histogram(bins = 25, fill = pal_setting[["Semi-outdoor"]], colour = "white", linewidth = 0.3) +
+  geom_vline(data = split_long %>% group_by(measure) %>% summarise(med = median(value)),
+             aes(xintercept = med), linetype = "dashed", colour = ink, linewidth = 0.4) +
+  facet_wrap(~ measure, scales = "free_x", strip.position = "bottom") +
+  labs(x = NULL, y = "Number of sample splits") + strip_as_x
+apa_figure(p, "splits", "Stability of the Tipping Estimates Across 200 Sample Splits",
+           note = sprintf("Dashed lines mark the medians reported in %s.", tn("tipping")),
+           file = "fig_tipping_splits", height = 3.3)
+```
+```{r tab-tip-heat}
+apa_reg_table(list(`EHW loss (pp)` = tip_heat), labels = c(past_tippingTRUE = "Past the tipping point in 2015–2019"),
+  id = "tip_heat", title = "Are Tipped Occupations Hotter?",
+  note = "Occupation-level regression weighted by 2015–2019 employment. Heteroskedasticity-robust (HC3) standard errors are in parentheses.")
+```
+
+# Stage 6: The persistence of redlining
+
+$$S_{jt} = \phi\, HRI_{j} + \tau_t + \varepsilon_{jt}$$
+
+Tract-year observations for HOLC-graded home tracts, weighted by jobs, standard errors clustered by tract.
+
+```{r stage6, results = "hide"}
+lodes <- data.table::fread(lodes_file, select = c("h_geocode", "year", "S000", "SE01", "SI01", "SI02"),
+                           colClasses = list(character = "h_geocode")) %>%
+  as_tibble() %>%
+  mutate(tract = substr(h_geocode, 1, 11)) %>%
+  group_by(tract, year) %>%
+  summarise(across(c(S000, SE01, SI01, SI02), sum), .groups = "drop") %>%
+  mutate(heat_sector_share = 100 * (SI01 + SI02) / S000, low_earnings_share = 100 * SE01 / S000,
+         period = cut(year, c(2001, 2009, 2019, 2023), labels = c("2002–2009", "2010–2019", "2020–2023")))
+hri <- read_xlsx(hri_file) %>% transmute(tract = as.character(GEOID20), HRI = HRI2020)
+lodes <- lodes %>% left_join(hri, by = "tract") %>%
+  mutate(grade_group = case_when(is.na(HRI) ~ "Not graded by HOLC",
+                                 HRI >= 3 ~ "Mostly C–D (HRI of 3 or more)",
+                                 TRUE ~ "Mostly A–B (HRI under 3)"))
+graded <- lodes %>% filter(!is.na(HRI)) %>% mutate(decades = (year - 2002) / 10)
+red1 <- lm_cl(heat_sector_share ~ HRI + factor(year), graded, cluster = "tract", weights = "S000")
+red2 <- lm_cl(heat_sector_share ~ HRI * decades, graded, cluster = "tract", weights = "S000")
+red3 <- lm_cl(low_earnings_share ~ HRI + factor(year), graded, cluster = "tract", weights = "S000")
+b_hri <- coef_of(red1, "HRI"); b_hri_trend <- coef_of(red2, "HRI:decades"); b_hri_low <- coef_of(red3, "HRI")
+n_graded <- n_distinct(graded$tract)
+```
+```{r fig-redlining, results = "asis", fig.height = 3.8}
+p <- lodes %>%
+  group_by(grade_group, year) %>%
+  summarise(share = weighted.mean(heat_sector_share, S000), .groups = "drop") %>%
+  mutate(grade_group = factor(grade_group, levels = names(pal_grade))) %>%
+  ggplot(aes(year, share, colour = grade_group)) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.4) +
+  scale_colour_manual(values = pal_grade) +
+  labs(x = "Year", y = "Residents' jobs in heat-exposed\nindustries (%)")
+apa_figure(p, "redlining", "Share of Durham Residents' Jobs in Heat-Exposed Industries by Redlining Grade of Home Tract, 2002–2023",
+           note = "Job-weighted means of tract shares. Heat-exposed industries are goods-producing industries and trade, transportation, and utilities. HRI = Historic Redlining Indicator; HOLC = Home Owners' Loan Corporation.",
+           file = "fig_redlining_trend", height = 3.8)
+```
+```{r tab-redlining}
+apa_reg_table(list(`(1) Heat-exposed industries` = red1, `(2) Trend` = red2, `(3) Low-earning jobs` = red3),
+  labels = c(HRI = "Historic Redlining Indicator (1–4)", decades = "Decades since 2002",
+             `HRI:decades` = "HRI × decades since 2002"),
+  id = "redlining", title = "Historic Redlining and Residents' Employment in Heat-Exposed Work, 2002–2023",
+  add_rows = list(`Year fixed effects` = c("Yes", "No", "Yes")),
+  note = sprintf("Tract-year observations for HOLC-graded home tracts, weighted by jobs. Outcomes are percentages of residents' jobs. Low-earning jobs pay $1,250 a month or less. Standard errors, clustered by tract (%d clusters), are in parentheses.", n_graded))
+```
+```{r tab-redlining-desc}
+lodes %>% group_by(`Home tract` = grade_group, period) %>%
+  summarise(share = weighted.mean(heat_sector_share, S000), tracts = n_distinct(tract), .groups = "drop") %>%
+  pivot_wider(names_from = period, values_from = share) %>% rename(Tracts = tracts) %>%
+  apa_table("redlining_desc", "Share of Durham Residents' Jobs in Heat-Exposed Industries (%) by Redlining Grade of Home Tract",
+            note = "Job-weighted means of tract shares.", digits = c(0, 0, 1, 1, 1))
+```
+
+# Stage 7: Precaution versus wage premiums
+
+$$MB_i = \left(L_{o(i)} - L_{o(i)}^{early}\right) \times 680 \text{ hours} \times w_i, \qquad MC = c$$
+
+```{r stage7, results = "hide"}
+beta_g <- setNames(pmax(premium_by_race$estimate, 0), premium_by_race$group)
+hours_summer <- summer_workdays * hours_per_day
+cba <- hot_wage %>% filter(durham) %>%
+  mutate(early = replace_na(early_arrival, 0) == 1,
+         beta = coalesce(beta_g[as.character(race)], beta_g["White"]),
+         current_loss = if_else(early, ehw_loss_early, ehw_loss),
+         lost_output = current_loss * hours_summer * wage,
+         heat_premium = earnings * (1 - exp(-beta * ehw_pp)),
+         recovered = if_else(early, 0, (ehw_loss - ehw_loss_early) * hours_summer * wage),
+         net_benefit = recovered - precaution_cost_per_worker,
+         wage_quintile = wtd_ntile(wage, weight, 5))
+
+summarise_cba <- function(d) d %>%
+  summarise(Workers = sum(weight), `Mean hourly wage (USD)` = weighted.mean(wage, weight),
+            `Summer output lost to heat (USD)` = weighted.mean(lost_output, weight),
+            `Annual wage premium for heat (USD)` = weighted.mean(heat_premium, weight),
+            `Output recovered by early shift (USD)` = weighted.mean(recovered, weight),
+            `Net of precaution cost (USD)` = weighted.mean(net_benefit, weight),
+            `Net as share of earnings (%)` = 100 * weighted.mean(net_benefit / earnings, weight), .groups = "drop")
+cba_race_tbl <- cba %>% filter(race %in% c("White", "Black", "Hispanic")) %>%
+  group_by(Race = as.character(race)) %>% summarise_cba() %>%
+  mutate(Race = factor(Race, levels = names(pal_race))) %>% arrange(Race) %>% mutate(Race = as.character(Race))
+cba_quintile_tbl <- cba %>% group_by(`Wage quintile` = wage_quintile) %>% summarise_cba()
+kakwani_tbl <- bind_rows(`Gross benefit of the early shift` = kakwani(cba$recovered, cba$earnings, cba$weight),
+                         `Summer output lost to heat (a burden)` = kakwani(cba$lost_output, cba$earnings, cba$weight),
+                         .id = "Distribution") %>%
+  mutate(reading = if_else(str_detect(Distribution, "burden"),
+                           recode(reading, Progressive = "Falls more on lower earners",
+                                  Regressive = "Falls more on higher earners"), reading))
+
+# Marginal benefit and marginal cost of precaution
+mc_levels <- precaution_cost_scenarios * precaution_cost_per_worker
+mb_curve <- cba %>% filter(!early) %>% arrange(desc(recovered))
+efficient_n <- function(d, cost) sum(d$weight[d$recovered >= cost])
+q_star <- efficient_n(mb_curve, precaution_cost_per_worker)
+q_star_share <- q_star / sum(mb_curve$weight)
+n_already_early <- sum(cba$weight[cba$early])
+coverage_tbl <- tibble(Scenario = names(mc_levels), mc = unname(mc_levels)) %>%
+  mutate(`Cost per worker (USD)` = mc,
+         `Efficient coverage (workers)` = map_dbl(mc, ~ efficient_n(mb_curve, .x)),
+         `Efficient coverage (% of eligible workers)` = 100 * `Efficient coverage (workers)` / sum(mb_curve$weight),
+         `Net gain at efficient coverage (USD, thousands)` = map_dbl(mc, ~ sum(pmax(mb_curve$recovered - .x, 0) * mb_curve$weight)) / 1e3,
+         `Net gain with universal coverage (USD, thousands)` = map_dbl(mc, ~ sum((mb_curve$recovered - .x) * mb_curve$weight)) / 1e3) %>%
+  select(-mc)
+gain_eff <- coverage_tbl$`Net gain at efficient coverage (USD, thousands)`[2]
+gain_all <- coverage_tbl$`Net gain with universal coverage (USD, thousands)`[2]
+
+lost_start <- sum(mb_curve$lost_output * mb_curve$weight)
+total_cost <- tibble(covered = c(0, cumsum(mb_curve$weight)),
+                     `Output lost to heat` = lost_start - c(0, cumsum(mb_curve$recovered * mb_curve$weight)),
+                     `Precaution cost` = precaution_cost_per_worker * covered) %>%
+  mutate(`Total cost` = `Output lost to heat` + `Precaution cost`)
+cost_min <- total_cost %>% slice_min(`Total cost`, n = 1, with_ties = FALSE)
+
+clears_tbl <- bind_rows(
+  cba %>% filter(!early, race %in% names(pal_race)) %>% mutate(Group = as.character(race), ord = match(Group, names(pal_race))),
+  cba %>% filter(!early) %>% mutate(Group = paste("Wage quintile", wage_quintile), ord = 10 + wage_quintile)) %>%
+  group_by(ord, Group) %>%
+  summarise(Workers = sum(weight),
+            `Mean marginal benefit (USD)` = weighted.mean(recovered, weight),
+            `At half cost (%)` = 100 * weighted.mean(recovered >= mc_levels[["Half the OSHA cost"]], weight),
+            `At OSHA cost (%)` = 100 * weighted.mean(recovered >= mc_levels[["OSHA benchmark"]], weight),
+            `At twice the cost (%)` = 100 * weighted.mean(recovered >= mc_levels[["Twice the OSHA cost"]], weight),
+            .groups = "drop") %>% arrange(ord) %>% select(-ord)
+clears_race <- clears_tbl %>% filter(Group %in% names(pal_race))
+
+occ_shift <- map_dfr(shift_starts, function(s) {
+  cv <- loss_curve(s:(s + hours_per_day - 1))
+  occupations %>% transmute(socp, start = s,
+                            loss_s = p_hot * (sun_weight * interp(cv, "sun", watts) + (1 - sun_weight) * interp(cv, "shade", watts)))
+})
+start_margin <- cba %>% filter(!early) %>%
+  select(socp, weight, wage) %>%
+  inner_join(occ_shift, by = "socp", relationship = "many-to-many") %>%
+  group_by(start) %>%
+  summarise(loss_value = weighted.mean(loss_s * hours_summer * wage, weight), .groups = "drop") %>%
+  arrange(desc(start)) %>%
+  mutate(total = first(loss_value) - loss_value,
+         marginal = total - lag(total, default = 0),
+         label = factor(sprintf("%02d:00", start), levels = sprintf("%02d:00", sort(shift_starts, decreasing = TRUE))))
+
+marginal_heat <- cba %>%
+  filter(race %in% names(pal_race)) %>%
+  mutate(race = factor(as.character(race), levels = names(pal_race))) %>%
+  group_by(race) %>%
+  summarise(premium = weighted.mean(earnings * beta * exp(-beta * ehw_pp), weight),
+            output = weighted.mean(hours_summer * wage / 100, weight), .groups = "drop")
+```
+```{r tab-cba-race}
+cba_race_tbl %>%
+  apa_table("cba_race", "Heat Costs, Wage Premiums, and the Net Benefit of an Early Shift by Race and Ethnicity, Durham County",
+            note = sprintf("Means per outdoor and semi-outdoor wage worker. Output lost and recovered are for the %d summer workdays; the precaution cost is %s per worker. Health benefits are not counted.", summer_workdays, usd0(precaution_cost_per_worker)),
+            digits = c(0, 0, 2, 0, 0, 0, 0, 2))
+```
+```{r fig-quintile, results = "asis", fig.height = 3.8}
+p <- cba %>%
+  group_by(wage_quintile) %>%
+  summarise(`Summer output lost to heat` = weighted.mean(lost_output, weight),
+            `Annual wage premium for heat` = weighted.mean(heat_premium, weight),
+            `Output recovered by an early shift` = weighted.mean(recovered, weight), .groups = "drop") %>%
+  pivot_longer(-wage_quintile, names_to = "measure") %>%
+  mutate(measure = factor(measure, levels = c("Summer output lost to heat", "Annual wage premium for heat",
+                                              "Output recovered by an early shift")),
+         wage_quintile = factor(wage_quintile, levels = 1:5, labels = c("Q1 (lowest)", "Q2", "Q3", "Q4", "Q5 (highest)"))) %>%
+  ggplot(aes(wage_quintile, value, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.8) +
+  geom_hline(yintercept = precaution_cost_per_worker, linetype = "dashed", colour = ink, linewidth = 0.4) +
+  scale_fill_manual(values = c("#f47230", "#257de0", "#00b894")) +
+  scale_y_continuous(labels = usd) +
+  guides(fill = guide_legend(ncol = 1)) +
+  labs(x = "Hourly wage quintile", y = "USD per worker")
+apa_figure(p, "quintile", "Per-Worker Costs of Heat and Benefits of an Early Shift by Wage Quintile, Durham County",
+           note = sprintf("Means for outdoor and semi-outdoor wage workers. The dashed line marks the precaution cost per worker (%s). Values are reported in %s.", usd0(precaution_cost_per_worker), tn("cba_quintile")),
+           file = "fig_costs_by_quintile", height = 3.8)
+```
+```{r tab-cba-quintile}
+cba_quintile_tbl %>%
+  apa_table("cba_quintile", "Heat Costs, Wage Premiums, and the Net Benefit of an Early Shift by Wage Quintile, Durham County",
+            note = "Means per outdoor and semi-outdoor wage worker; quintile 1 is the lowest paid.",
+            digits = c(0, 0, 2, 0, 0, 0, 0, 2))
+```
+```{r fig-mbmc, results = "asis", fig.height = 4.2}
+mb_path <- step_path(mb_curve$weight / 1e3, mb_curve$recovered)
+gain <- mb_path %>% mutate(top = pmax(y, precaution_cost_per_worker)) %>% filter(x <= q_star / 1e3)
+mc_lines <- tibble(scenario = names(mc_levels), mc = unname(mc_levels), benchmark = scenario == "OSHA benchmark")
+x_max <- max(mb_path$x)
+p <- ggplot() +
+  geom_ribbon(data = gain, aes(x = x, ymin = precaution_cost_per_worker, ymax = top),
+              fill = pal_site[["Sun"]], alpha = 0.25) +
+  geom_path(data = mb_path, aes(x, y), colour = pal_site[["Shade"]], linewidth = 0.8) +
+  geom_hline(data = mc_lines, aes(yintercept = mc, linetype = benchmark),
+             colour = ink, linewidth = 0.45, show.legend = FALSE) +
+  geom_text(data = mc_lines, aes(x = x_max, y = mc, label = paste0("MC: ", scenario, " (", usd(mc), ")")),
+            hjust = 1, vjust = -0.5, size = 3) +
+  geom_vline(xintercept = q_star / 1e3, linetype = "dotted", colour = ink, linewidth = 0.5) +
+  annotate("text", x = q_star / 1e3, y = max(mb_path$y), hjust = -0.05, vjust = 1,
+           label = sprintf("q* = %s workers", cnt(q_star))) +
+  annotate("text", x = x_max * 0.03, y = max(mb_path$y) * 0.95, hjust = 0, vjust = 1,
+           colour = pal_site[["Shade"]], label = "Marginal benefit\n(output recovered)") +
+  scale_linetype_manual(values = c(`TRUE` = "solid", `FALSE` = "dashed")) +
+  scale_y_continuous(labels = usd) +
+  labs(x = "Workers covered, highest benefit first (thousands)", y = "USD per worker per year")
+apa_figure(p, "mbmc", "Marginal Benefit and Marginal Cost of Moving Outdoor Work to an Early Shift, Durham County",
+           note = "The stepped curve ranks outdoor and semi-outdoor wage workers not already on an early schedule by the output an early shift would recover for them each summer. Horizontal lines are the marginal cost of covering one more worker at half, one, and two times the OSHA benchmark. Efficient coverage q* is where the curve meets the OSHA benchmark; the shaded area is the net gain from covering those workers. MC = marginal cost.",
+           file = "fig_mb_mc_precaution", height = 4.2)
+```
+```{r tab-coverage}
+coverage_tbl %>%
+  apa_table("coverage", "Efficient Coverage of an Early Shift Under Three Precaution Costs, Durham County",
+            note = sprintf("Eligible workers are outdoor and semi-outdoor wage workers not already starting before 7 a.m.; %s workers who already do are excluded. Net gains count recovered output only.", cnt(n_already_early)),
+            digits = c(0, 0, 0, 1, 1, 1))
+```
+```{r fig-total-cost, results = "asis", fig.height = 3.8}
+p <- total_cost %>%
+  pivot_longer(-covered, names_to = "component") %>%
+  mutate(component = factor(component, levels = c("Output lost to heat", "Precaution cost", "Total cost"))) %>%
+  ggplot(aes(covered / 1e3, value / 1e6, colour = component)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(data = cost_min, aes(covered / 1e3, `Total cost` / 1e6), inherit.aes = FALSE, size = 3, colour = ink) +
+  annotate("text", x = cost_min$covered / 1e3, y = cost_min$`Total cost` / 1e6, vjust = -1,
+           label = sprintf("Minimum total cost at q* = %s workers", cnt(cost_min$covered))) +
+  scale_colour_manual(values = c(`Output lost to heat` = pal_site[["Sun"]], `Precaution cost` = pal_site[["Shade"]],
+                                 `Total cost` = ink)) +
+  scale_y_continuous(labels = scales::label_dollar(accuracy = 0.1)) +
+  labs(x = "Workers covered, highest benefit first (thousands)", y = "USD millions per year")
+apa_figure(p, "total_cost", "Total Cost of Heat to Durham Employers as Early-Shift Coverage Expands",
+           note = sprintf("Coverage expands in order of benefit. Precaution is costed at the OSHA benchmark (%s per worker). Total cost is lowest where marginal benefit equals marginal cost.", usd0(precaution_cost_per_worker)),
+           file = "fig_total_cost", height = 3.8)
+```
+```{r fig-mb-race, results = "asis", fig.height = 4}
+mb_race <- cba %>%
+  filter(!early, race %in% names(pal_race)) %>%
+  mutate(race = factor(as.character(race), levels = names(pal_race))) %>%
+  group_by(race) %>% arrange(desc(recovered), .by_group = TRUE) %>%
+  reframe(step_path(weight / sum(weight), recovered))
+p <- ggplot(mb_race, aes(x, y, colour = race)) +
+  geom_hline(yintercept = precaution_cost_per_worker, colour = ink, linewidth = 0.45) +
+  annotate("text", x = 1, y = precaution_cost_per_worker, hjust = 1, vjust = -0.5, size = 3,
+           label = paste0("MC: OSHA benchmark (", usd(precaution_cost_per_worker), ")")) +
+  geom_path(linewidth = 0.8) +
+  scale_colour_manual(values = pal_race) +
+  scale_x_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = usd) +
+  labs(x = "Share of the group's workers covered, highest benefit first", y = "USD per worker per year")
+apa_figure(p, "mb_race", "Marginal Benefit of an Early Shift by Race and Ethnicity, Durham County",
+           note = "Each curve ranks a group's eligible workers by output recovered. The share of a group to the left of where its curve meets the cost line is the share for whom precaution pays for itself in output alone.",
+           file = "fig_mb_by_race", height = 4)
+```
+```{r tab-clears}
+clears_tbl %>%
+  apa_table("clears", "Share of Workers for Whom an Early Shift Pays for Itself, by Race, Ethnicity, and Wage Quintile",
+            note = "Eligible Durham outdoor and semi-outdoor wage workers. Columns give the share whose recovered output is at least the precaution cost at half, one, and two times the OSHA benchmark.",
+            digits = c(0, 0, 0, 1, 1, 1))
+```
+```{r tab-kakwani}
+kakwani_tbl %>% rename(`Kakwani index` = K, Reading = reading) %>%
+  apa_table("kakwani", "Vertical Incidence of Heat Costs and Early-Shift Benefits",
+            note = "Kakwani index: the concentration index of the benefit or burden by earnings minus the Gini coefficient of earnings. A negative index means the distribution is more favorable to lower earners than earnings themselves.",
+            digits = c(0, 3, 0))
+```
+```{r fig-shift-start, results = "asis", fig.height = 3.8}
+p <- ggplot(start_margin, aes(label)) +
+  geom_col(aes(y = marginal, fill = "Marginal benefit of starting one hour earlier"), width = 0.6) +
+  geom_line(aes(y = total, group = 1, colour = "Total benefit relative to a 9:00 start"), linewidth = 0.8) +
+  geom_point(aes(y = total, colour = "Total benefit relative to a 9:00 start"), size = 2.2) +
+  geom_hline(yintercept = precaution_cost_per_worker, linetype = "dashed", colour = ink, linewidth = 0.4) +
+  scale_fill_manual(values = pal_site[["Shade"]]) + scale_colour_manual(values = pal_site[["Sun"]]) +
+  scale_y_continuous(labels = usd) +
+  labs(x = "Shift start time (8-hour shift)", y = "USD per worker per summer")
+apa_figure(p, "shift_start", "Marginal and Total Benefit of Starting the Workday Earlier, Durham County",
+           note = sprintf("Means per eligible outdoor and semi-outdoor wage worker. The dashed line marks the precaution cost per worker (%s). Costs specific to very early work, such as night premiums, transportation, and child care, are not measured.", usd0(precaution_cost_per_worker)),
+           file = "fig_shift_start_margin", height = 3.8)
+```
+```{r fig-marginal-heat, results = "asis", fig.height = 3.6}
+p <- marginal_heat %>%
+  pivot_longer(-race, names_to = "measure") %>%
+  mutate(measure = factor(measure, levels = c("premium", "output"),
+                          labels = c("Marginal wage premium (paid to the worker)", "Marginal output lost (summer)"))) %>%
+  ggplot(aes(race, value, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.74) +
+  scale_fill_manual(values = c(`Marginal wage premium (paid to the worker)` = pal_site[["Shade"]],
+                               `Marginal output lost (summer)` = pal_site[["Sun"]])) +
+  scale_y_continuous(labels = usd) +
+  labs(x = "Race and ethnicity", y = "USD per worker per pp of EHW loss")
+apa_figure(p, "marginal_heat", "The Marginal Cost of Heat to Employers: Wage Premium Versus Lost Output",
+           note = sprintf("Means per Durham outdoor and semi-outdoor wage worker. The marginal premium uses the group-specific premiums in %s, set to zero when negative.", tn("premium_race")),
+           file = "fig_marginal_cost_of_heat", height = 3.6)
+```
+```{r tab-marginal-heat}
+marginal_heat %>%
+  transmute(`Race or ethnicity` = as.character(race), `Marginal wage premium per pp (USD per year)` = premium,
+            `Marginal output lost per pp (USD per summer)` = output) %>%
+  apa_table("marginal_heat", "The Marginal Cost of Heat to Durham Employers per Worker and Percentage Point of EHW Loss",
+            digits = c(0, 0, 0))
+```
+
+# Summary of hypothesis tests and saved files
+
+```{r summary-and-files, results = "hide"}
+fmt <- function(x) sub("^-", "\u2212", sprintf("%.4f%s (%.4f)", x$estimate, stars(if (is.null(x$p.value)) 1 else x$p.value), x$std.error))
+verdict <- function(est, p, expected) {
+  right <- if (expected == "Positive") est > 0 else est < 0
+  if (is.na(p)) return(if (right) "Consistent (descriptive)" else "Not consistent")
+  if (p < 0.10) { if (right) "Supported" else "Contradicted" } else "Not supported"
+}
+tip_test <- tipping %>% transmute(estimate, std.error, p.value = 2 * pnorm(-abs(estimate / std.error)))
+ci_test  <- tibble(estimate = vertical$ci[1], std.error = NA_real_, p.value = NA_real_)
+hyp_rows <- list(
+  list("H1. Hotter jobs pay more (log wage per pp of EHW loss)", "Rosen; Tiebout job choice", wage_premium, "Positive"),
+  list("H2a. Black workers are paid less for the same heat", "Stratification", int_black, "Negative"),
+  list("H2b. Hispanic workers are paid less for the same heat", "Stratification", int_hisp, "Negative"),
+  list("H3a. Black workers hold hotter jobs at the same education (pp)", "Horizontal equity", b_black, "Positive"),
+  list("H3b. Hispanic workers hold hotter jobs at the same education (pp)", "Horizontal equity", b_hisp, "Positive"),
+  list("H4. A degree moves Black workers out of heat less (pp)", "Lateral mobility", lat_black, "Positive"),
+  list("H5. Heat is concentrated in lower-paid work (concentration index)", "Vertical equity", ci_test, "Negative"),
+  list("H6. White employment falls past the tipping point (pp)", "Schelling", tip_test, "Negative"),
+  list("H7. Residents of redlined tracts work more in heat-exposed industries (pp per HRI point)", "Stratification (persistence)", b_hri, "Positive"))
+summary_tbl <- map_dfr(hyp_rows, function(r) {
+  x <- r[[3]]
+  tibble(Hypothesis = r[[1]], Framework = r[[2]],
+         `Estimate (SE)` = if (is.na(x$std.error)) num(x$estimate, 3) else fmt(x),
+         `Expected sign` = r[[4]], Evidence = verdict(x$estimate, x$p.value, r[[4]]))
+})
+
+write_csv(occupations, file.path(out_dir, "occupation_ehw_loss.csv"))
+write_csv(sensor_place, file.path(out_dir, "sensor_place_effects.csv"))
+write_csv(occ_panel, file.path(out_dir, "occupation_tipping_panel.csv"))
+write_csv(summary_tbl, file.path(out_dir, "hypothesis_summary.csv"))
+write_csv(coverage_tbl, file.path(out_dir, "precaution_efficient_coverage.csv"))
+write_csv(start_margin %>% select(-label), file.path(out_dir, "shift_start_marginal_benefit.csv"))
+```
+```{r tab-summary}
+apa_table(summary_tbl, "summary", "Summary of Hypothesis Tests",
+          note = "Standard errors are in parentheses: clustered by occupation for H1–H4, by tract for H7, and the median across sample splits for H6. \"Supported\" means the estimate has the expected sign and p < .10; \"Not supported\" means it is not statistically different from zero at that level or has the wrong sign without significance; \"Contradicted\" means a significant estimate of the opposite sign. H5 is descriptive. *p < .10. **p < .05. ***p < .01.")
+```
+
+# Full model output
+
+Every estimated coefficient (fixed effects omitted), with the same robust standard errors used in the tables: clustered by occupation for worker-level models, by tract for the redlining models, and HC3 otherwise.
+
+```{r full-output, results = "asis"}
+fe_terms <- "^factor\\(|^family|^job_zone_f|^education|^\\(Intercept\\)"
+models <- list(
+  "Site model (Stage 1)" = site_model,
+  "Sorting (1) race only" = sort1, "Sorting (2) with controls" = sort2,
+  "Sorting (3) lateral mobility" = sort3, "Sorting (4) Durham" = sort4,
+  "Early start (Stage 3)" = early_model,
+  "Wage (1) no controls" = wage1, "Wage (2) with controls" = wage2, "Wage (3) by race" = wage3,
+  "Wage (4) all occupations" = wage4, "Wage (5) Durham by race" = wage5,
+  "OEWS unweighted" = oews1, "OEWS employment-weighted" = oews2,
+  "Tipped occupations hotter (Stage 5)" = tip_heat,
+  "Redlining (1) heat-exposed industries" = red1, "Redlining (2) trend" = red2,
+  "Redlining (3) low-earning jobs" = red3)
+for (nm in names(models)) {
+  m <- models[[nm]]
+  cat("\n\n### ", nm, "\n\n", sep = "")
+  cat("N = ", format(nobs(m), big.mark = ","), "; R² = ", sprintf("%.3f", summary(m)$r.squared), "\n\n", sep = "")
+  robust_coefs(m) %>%
+    filter(!str_detect(term, fe_terms) | str_detect(term, ":")) %>%
+    mutate(stars = stars(p.value)) %>%
+    knitr::kable(digits = 4, format = "pipe") %>% print()
+}
+```
+
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
